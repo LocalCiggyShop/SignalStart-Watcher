@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("../content.js", import.meta.url), "utf8");
+const tradeReader = readFileSync(new URL("../trade-reader.js", import.meta.url), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function page({ initialFailure, statePromise, stateFailure } = {}) {
@@ -51,7 +52,8 @@ function page({ initialFailure, statePromise, stateFailure } = {}) {
       }
     }
   };
-  vm.runInNewContext(source, {
+  const context = vm.createContext({
+    performance,
     location: { href: "https://www.signalstart.com/analysis/example/123", reload() { reloads++; } },
     chrome: { runtime, storage: { onChanged: {
       addListener(fn) { storageChanged = fn; },
@@ -76,9 +78,10 @@ function page({ initialFailure, statePromise, stateFailure } = {}) {
           ? [{ textContent: "Floating PL", querySelector() { return { textContent: floatingDisplay }; } }]
           : [{ textContent: "Open Trades (0)" }];
       }
-    },
-    SignalStartTradeReader: { readOpenTradeKeys() { return []; } }
+    }
   });
+  vm.runInContext(tradeReader, context);
+  vm.runInContext(source, context);
   return {
     messages, parts, timers, observers, runtime, state,
     set failure(value) { failure = value; },

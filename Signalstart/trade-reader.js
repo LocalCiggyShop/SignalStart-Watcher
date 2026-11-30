@@ -57,6 +57,12 @@ globalThis.SignalStartTradeReader = (() => {
     return [...keys].sort();
   }
 
+  function openTradeCount(label) {
+    const match = text(label).match(/^Open\s*Trades\s*\(\s*(\d+)\s*\)$/i);
+    const count = match ? Number(match[1]) : null;
+    return Number.isSafeInteger(count) ? count : null;
+  }
+
   function openTradeKeysFromRows(headers, rows, count) {
     if (count === 0) return [];
     if (!Number.isSafeInteger(count) || count <= 0) return null;
@@ -88,5 +94,5 @@ globalThis.SignalStartTradeReader = (() => {
     return openTradeKeysFromRows(headers, rows, count);
   }
 
-  return Object.freeze({ read, validate, readOpenTradeKeys, openTradeKeysFromRows, validateOpenTradeKeys });
+  return Object.freeze({ read, validate, openTradeCount, readOpenTradeKeys, openTradeKeysFromRows, validateOpenTradeKeys });
 })();

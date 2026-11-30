@@ -119,10 +119,11 @@ function openTradeKeysFromHtml(html, count) {
 export function parseStatsFromHtml(html) {
   if (!html) return null;
   const floating = extractLabeledValue(html, "Floating\\s*PL");
-  if (!floating || floating.value == null) return null;
-
-  const openTradesMatch = html.match(/Open\s*Trades\s*\((\d+)\)/i);
-  const openTrades = openTradesMatch ? Number(openTradesMatch[1]) : null;
+  const tradesLabel = html.match(/<(a|button|div)\b[^>]*\s(?:href|data-target|aria-controls)\s*=\s*["']#?openTradesListData["'][^>]*>([\s\S]*?)<\/\1>/i)?.[2];
+  const openTrades = globalThis.SignalStartTradeReader.openTradeCount(
+    tradesLabel && decodeHtmlEntities(tradesLabel.replace(/<[^>]+>/g, " "))
+  );
+  if (floating?.value == null && openTrades == null) return null;
   const freshnessMatch = html.match(/caption-helper[^>]*>\s*([^<]+?ago)\s*</i);
   const nameMatch =
     html.match(/<h1[^>]*>\s*([^<]+?)\s*(?:Forex Signals)?\s*<\/h1>/i) ||
@@ -132,8 +133,8 @@ export function parseStatsFromHtml(html) {
   name = name.replace(/\s*Forex Signals\s*$/i, "").trim();
 
   return {
-    floatingDisplay: floating.display,
-    floatingValue: floating.value,
+    floatingDisplay: floating?.display ?? null,
+    floatingValue: floating?.value ?? null,
     openTrades,
     openTradeKeys: openTradeKeysFromHtml(html, openTrades),
     freshness: freshnessMatch ? decodeHtmlEntities(freshnessMatch[1]).trim() : null,
@@ -410,7 +411,7 @@ export async function fetchSignalStats(url, { signal } = {}) {
   const html = await response.text();
   const stats = parseStatsFromHtml(html);
   if (!stats) {
-    throw new Error("Could not find Floating PL on that page");
+    throw new Error("Could not find Floating P/L or Open Trades on that page");
   }
   return { ...parsed, ...stats };
 }

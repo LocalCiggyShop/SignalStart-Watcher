@@ -88,6 +88,7 @@ test("reports later page changes without repeating unchanged values", async () =
   observer.callback([{ target: {} }]);
   await waitFor(() => messages.length === 2);
   assert.equal(messages[1].payload.floatingValue, 10);
+  assert.equal(messages[1].payload.openTrades, undefined, "a P/L-only update should not replay the trade count");
 
   observer.callback([{ target: {} }]);
   await new Promise((resolve) => setTimeout(resolve, 70));
@@ -99,7 +100,7 @@ test("reports open trades and row replacements even when Floating PL is unchange
   openTrades = 1;
   observer.callback([{ target: {} }]);
   await waitFor(() => messages.length === count + 1);
-  assert.equal(messages.at(-1).payload.floatingValue, 10);
+  assert.equal(messages.at(-1).payload.floatingValue, undefined, "a trade-only update should not replay P/L");
   assert.equal(messages.at(-1).payload.openTrades, 1);
   assert.deepEqual(messages.at(-1).payload.openTradeKeys, ['["16/10/2026","US30"]']);
 
@@ -107,4 +108,11 @@ test("reports open trades and row replacements even when Floating PL is unchange
   observer.callback([{ target: {} }]);
   await waitFor(() => messages.length === count + 2);
   assert.deepEqual(messages.at(-1).payload.openTradeKeys, ['["17/10/2026","US30"]']);
+
+  floatingDisplay = "—";
+  openTrades = 0;
+  observer.callback([{ target: {} }]);
+  await waitFor(() => messages.length === count + 3);
+  assert.equal(messages.at(-1).payload.openTrades, 0);
+  assert.deepEqual(messages.at(-1).payload.openTradeKeys, []);
 });

@@ -7,8 +7,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 UPDATER = Path(__file__).resolve().parent
+DEV_SUFFIX = " (dev)"
 RUNTIME_FILES = (
-    "manifest.json",
     "background.js", "shared.js", "trade-reader.js",
     "browser-updater.js", "update-config.js", "updates.html", "updates.js",
     "content.js", "content.css",
@@ -27,6 +27,8 @@ def openssl(*arguments, payload=None):
 
 def build(args):
     manifest = json.loads((args.source / "manifest.json").read_bytes())
+    manifest["name"] = manifest["name"].removesuffix(DEV_SUFFIX)
+    manifest["action"]["default_title"] = manifest["action"]["default_title"].removesuffix(DEV_SUFFIX)
     version = manifest["version"]
     paths = (*RUNTIME_FILES, *manifest["icons"].values())
     files = {name: (args.source / name).read_bytes() for name in paths}
@@ -38,7 +40,7 @@ def build(args):
 
     payload = json.dumps({
         "manifest": manifest,
-        "files": {name: encode(data) for name, data in files.items() if name != "manifest.json"},
+        "files": {name: encode(data) for name, data in files.items()},
     }, separators=(",", ":")).encode()
     envelope = {
         "payload": encode(payload),
@@ -53,6 +55,7 @@ def build(args):
     package = args.output / "Signalstart.zip"
     with ZipFile(package, "x", ZIP_DEFLATED) as archive:
         archive.write(UPDATER / "INSTALL.txt", "INSTALL.txt")
+        archive.writestr(f"{folder}/manifest.json", json.dumps(manifest, indent=2) + "\n")
         for name, data in files.items():
             archive.writestr(f"{folder}/{name}", data)
     return package

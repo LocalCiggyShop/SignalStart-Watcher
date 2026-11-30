@@ -211,9 +211,10 @@ async function notify(
   { reportSoundErrors = false } = {}
 ) {
   if (settings.notificationsEnabled === false) return false;
+  const iconPath = chrome.runtime.getManifest?.().icons?.["128"] ?? "icons/icon128.png";
   await chrome.notifications.create(notificationId, {
     type: "basic",
-    iconUrl: chrome.runtime.getManifest?.().icons?.["128"] ?? "icons/icon128.png",
+    iconUrl: chrome.runtime.getURL(iconPath),
     title: `${signal.name}: ${decision.title}`,
     message: decision.message,
     priority: 2
@@ -250,11 +251,26 @@ async function testNotification() {
   return { ok: true };
 }
 
-function applyStats(signal, stats, settings, source, afterSave) {
-  const count = Number.isSafeInteger(stats.openTrades) && stats.openTrades >= 0
-    ? stats.openTrades : signal.openTrades;
-  const tradeKeys = globalThis.SignalStartTradeReader.validateOpenTradeKeys(stats.openTradeKeys, stats.openTrades)
-    ?? (count === signal.openTrades ? signal.openTradeKeys : null);
+function observationTime() {
+  return performance.timeOrigin + performance.now();
+}
+
+function applyStats(signal, stats, settings, source, afterSave, startedAt) {
+  const now = observationTime();
+  const observedAt = startedAt ?? (Number.isFinite(stats.capturedAt) ? Math.min(stats.capturedAt, now) : now);
+  // A live update can supersede one part of an in-flight poll.
+  const floatingSampleAt = signal.floatingSampleAt === undefined ? signal.sampleAt : signal.floatingSampleAt;
+  const tradesSampleAt = signal.openTradesSampleAt === undefined ? signal.sampleAt : signal.openTradesSampleAt;
+  const useFloating = Number.isFinite(stats.floatingValue) && observedAt >= (floatingSampleAt ?? 0);
+  const useTrades = Number.isSafeInteger(stats.openTrades) && stats.openTrades >= 0 &&
+    observedAt >= (tradesSampleAt ?? 0);
+  if (!useFloating && !useTrades) return null;
+
+  const count = useTrades ? stats.openTrades : signal.openTrades;
+  const tradeKeys = useTrades
+    ? globalThis.SignalStartTradeReader.validateOpenTradeKeys(stats.openTradeKeys, count)
+      ?? (count === signal.openTrades ? signal.openTradeKeys : null)
+    : signal.openTradeKeys;
   const previous = {
     floatingValue: signal.floatingValue,
     floatingDisplay: signal.floatingDisplay,
@@ -262,8 +278,8 @@ function applyStats(signal, stats, settings, source, afterSave) {
     openTradeKeys: signal.openTradeKeys
   };
   const next = {
-    floatingValue: stats.floatingValue,
-    floatingDisplay: stats.floatingDisplay,
+    floatingValue: useFloating ? stats.floatingValue : signal.floatingValue,
+    floatingDisplay: useFloating ? stats.floatingDisplay : signal.floatingDisplay,
     openTrades: count,
     openTradeKeys: tradeKeys
   };
@@ -279,15 +295,16 @@ function applyStats(signal, stats, settings, source, afterSave) {
   const updated = {
     ...signal,
     name: tidyName(stats.name, signal.name),
-    floatingValue: stats.floatingValue,
-    floatingDisplay: stats.floatingDisplay,
-    openTrades: count,
+    ...next,
     openTradeKeys: tradeKeys ?? null,
     freshness: stats.freshness || signal.freshness,
     lastCheckedAt: Date.now(),
-    sampleAt: Number.isFinite(stats.capturedAt) ? stats.capturedAt : Date.now(),
-    lastSource: source,
-    lastChangePercent: percentChange(previous.floatingValue, next.floatingValue),
+    sampleAt: Math.max(observedAt, signal.sampleAt ?? 0),
+    floatingSampleAt: useFloating ? observedAt : floatingSampleAt ?? null,
+    openTradesSampleAt: useTrades ? observedAt : tradesSampleAt ?? null,
+    lastSource: observedAt >= (signal.sampleAt ?? 0) ? source : signal.lastSource,
+    lastChangePercent: useFloating
+      ? percentChange(previous.floatingValue, next.floatingValue) : signal.lastChangePercent,
     error: null
   };
   if (decision.shouldAlert && !duplicateAlert) {
@@ -308,7 +325,8 @@ function applyStats(signal, stats, settings, source, afterSave) {
       if (failure || deliveredKind) {
         await updateSignals(currentSignals => {
           const current = currentSignals[signal.id];
-          if (!current || current.sampleAt !== updated.sampleAt || current.floatingValue !== updated.floatingValue) return { save: false };
+          if (!current || current.floatingSampleAt !== updated.floatingSampleAt ||
+              current.openTradesSampleAt !== updated.openTradesSampleAt) return { save: false };
           if (failure) current.error = `Desktop notification failed: ${failure?.message || String(failure)}`;
           else { current.lastAlertAt = Date.now(); current.lastKind = deliveredKind; }
           return { save: true };
@@ -340,17 +358,16 @@ async function runPollAll() {
   }
   for (const signal of watched) {
     if ((await getState()).monitoringPaused) break;
-    const startedAt = Date.now();
+    const startedAt = observationTime();
     try {
       const stats = await fetchWatchedStats(signal.url);
-      await updateSignals(async (currentSignals, settings, afterSave, paused) => {
+      await updateSignals((currentSignals, settings, afterSave, paused) => {
         if (paused) return { save: false };
         const current = currentSignals[signal.id];
         if (!current || current.enabled === false) return { save: false };
-        if (current.lastSource === "live" && current.lastCheckedAt >= startedAt) {
-          return { save: false };
-        }
-        currentSignals[signal.id] = applyStats(current, stats, settings, "poll", afterSave);
+        const updated = applyStats(current, stats, settings, "poll", afterSave, startedAt);
+        if (!updated) return { save: false };
+        currentSignals[signal.id] = updated;
         return { save: true };
       });
     } catch (error) {
@@ -359,7 +376,7 @@ async function runPollAll() {
         if (paused) return { save: false };
         const current = currentSignals[signal.id];
         if (!current || current.enabled === false) return { save: false };
-        if (current.lastSource === "live" && current.lastCheckedAt >= startedAt) {
+        if (current.sampleAt >= startedAt) {
           return { save: false };
         }
         currentSignals[signal.id] = {
@@ -400,17 +417,16 @@ async function addSignal(input) {
   });
   await syncWatchingRuntime();
   if ((await getState()).monitoringPaused) return (await getState()).signals[parsed.id];
-  const startedAt = Date.now();
+  const startedAt = observationTime();
   try {
     const stats = await fetchWatchedStats(parsed.url);
-    await updateSignals(async (currentSignals, settings, afterSave, paused) => {
+    await updateSignals((currentSignals, settings, afterSave, paused) => {
       if (paused) return { save: false };
       const current = currentSignals[parsed.id];
       if (!current || current.enabled === false) return { save: false };
-      if (current.lastSource === "live" && current.lastCheckedAt >= startedAt) {
-        return { save: false };
-      }
-      currentSignals[parsed.id] = applyStats(current, stats, settings, "poll", afterSave);
+      const updated = applyStats(current, stats, settings, "poll", afterSave, startedAt);
+      if (!updated) return { save: false };
+      currentSignals[parsed.id] = updated;
       return { save: true };
     });
   } catch (error) {
@@ -419,10 +435,10 @@ async function addSignal(input) {
       if (paused) return { save: false };
       const current = currentSignals[parsed.id];
       if (!current || current.enabled === false) return { save: false };
-      if (current.lastSource === "live" && current.lastCheckedAt >= startedAt) {
+      if (current.sampleAt >= startedAt) {
         return { save: false };
       }
-      current.error = error.message || "Could not read Floating PL yet";
+      current.error = error.message || "Could not read signal stats yet";
       return { save: true };
     });
   }
@@ -452,32 +468,13 @@ async function setSignalEnabled(id, enabled) {
 async function handleLiveStats(payload) {
   const parsed = parseAnalysisUrl(payload.url);
   if (!parsed) return;
-  if (
-    payload.floatingValue == null ||
-    !Number.isFinite(payload.floatingValue)
-  ) {
-    return;
-  }
-  await updateSignals(async (signals, settings, afterSave, paused) => {
+  await updateSignals((signals, settings, afterSave, paused) => {
     if (paused) return { save: false };
     const signal = signals[parsed.id];
     if (!signal || signal.enabled === false) return { save: false };
-    if (signal.lastSource === "live" && Number.isFinite(payload.capturedAt) &&
-        payload.capturedAt < signal.sampleAt) return { save: false };
-    signals[parsed.id] = applyStats(
-      signal,
-      {
-        floatingValue: payload.floatingValue,
-        floatingDisplay: payload.floatingDisplay,
-        openTrades: payload.openTrades,
-        freshness: payload.freshness,
-        name: payload.name,
-        capturedAt: payload.capturedAt,
-        openTradeKeys: payload.openTradeKeys
-      },
-      settings,
-      "live", afterSave
-    );
+    const updated = applyStats(signal, payload, settings, "live", afterSave);
+    if (!updated) return { save: false };
+    signals[parsed.id] = updated;
     return { save: true };
   });
 }

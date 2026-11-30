@@ -6,7 +6,8 @@
   let watching = false;
   let observer = null;
   let readTimer = 0;
-  let lastReported = null;
+  let lastFloatingReport = null;
+  let lastTradeReport = null;
   let watchedSignal = null;
   let floatingNode = null;
   let tradesNode = null;
@@ -157,8 +158,9 @@
     observer = new MutationObserver((mutations) => {
       if (!runtimeAvailable()) return;
       const roots = [floatingNode, tradesNode, document.getElementById("openTradesListData")].filter(Boolean);
+      const lookingForStats = !floatingNode?.isConnected || !tradesNode?.isConnected;
       if (!readTimer && mutations.some(({ target }) => !ui.root.contains(target) &&
-        (!roots.length || roots.some(root => root.isConnected === false || root === target ||
+        (lookingForStats || roots.some(root => root.isConnected === false || root === target ||
           root.contains?.(target) || target.contains?.(root) || !root.contains)))) {
         // Bound batching latency even if unrelated page animations never stop.
         readTimer = window.setTimeout(readAndReport, 25);
@@ -177,7 +179,8 @@
     observer = null;
     window.clearTimeout(readTimer);
     readTimer = 0;
-    lastReported = null;
+    lastFloatingReport = null;
+    lastTradeReport = null;
   }
 
   function renderPnl(display, value) {
@@ -192,48 +195,59 @@
     if (!watching || !runtimeAvailable()) return;
     const stats = readStats();
     if (!stats) return;
-    renderPnl(stats.floatingDisplay, stats.floatingValue);
-    const signature = JSON.stringify([stats.floatingValue, stats.openTrades, stats.openTradeKeys]);
-    if (signature === lastReported) return;
-    lastReported = signature;
-    sendMessage({ type: "LIVE_STATS", payload: stats })
+    const { floatingDisplay, floatingValue, openTrades, openTradeKeys, ...payload } = stats;
+    const floatingChanged = floatingValue != null && floatingValue !== lastFloatingReport;
+    const keys = openTradeKeys && JSON.stringify(openTradeKeys);
+    const tradesChanged = openTrades != null && (openTrades !== lastTradeReport?.count ||
+      (keys != null && keys !== lastTradeReport.keys));
+    if (!floatingChanged && !tradesChanged) return;
+    const tradeReport = tradesChanged ? { count: openTrades, keys } : null;
+    if (floatingChanged) {
+      renderPnl(floatingDisplay, floatingValue);
+      lastFloatingReport = floatingValue;
+      Object.assign(payload, { floatingDisplay, floatingValue });
+    }
+    if (tradesChanged) {
+      lastTradeReport = tradeReport;
+      Object.assign(payload, { openTrades, openTradeKeys });
+    }
+    const retryOnNextRead = () => {
+      if (floatingChanged && lastFloatingReport === floatingValue) lastFloatingReport = null;
+      if (tradesChanged && lastTradeReport === tradeReport) lastTradeReport = null;
+    };
+    sendMessage({ type: "LIVE_STATS", payload })
       .then((response) => {
-        if (response?.error && lastReported === signature) lastReported = null;
+        if (response?.error) retryOnNextRead();
       })
-      .catch(() => {
-        if (lastReported === signature) lastReported = null;
-      });
+      .catch(retryOnNextRead);
   }
 
   function readStats() {
     if (!floatingNode?.isConnected) floatingNode = [...document.querySelectorAll("li.list-group-item")]
       .find(el => /Floating\s*PL/i.test(el.textContent || ""));
-    const floatingLi = floatingNode;
-    if (!floatingLi) return null;
-    const display = (floatingLi.querySelector(".pull-right")?.textContent || "")
+    const display = (floatingNode?.querySelector(".pull-right")?.textContent || "")
       .replace(/\s+/g, " ")
       .trim();
     const value = parseMoney(display);
-    if (value == null) return null;
-
-    if (!tradesNode?.isConnected) tradesNode = document.querySelector('a[href="#openTradesListData"]') ||
-      [...document.querySelectorAll("a, li")].find((el) =>
-        /Open\s*Trades\s*\(/i.test(el.textContent || "")
-      );
-    const tradesText = tradesNode?.textContent || "";
-    const tradesMatch = tradesText.match(/Open\s*Trades\s*\((\d+)\)/i);
+    const tradeReader = globalThis.SignalStartTradeReader;
+    if (!tradesNode?.isConnected) tradesNode = document.querySelector(
+      '[href="#openTradesListData"], [data-target="#openTradesListData"], [aria-controls="openTradesListData"]'
+    ) || [...document.querySelectorAll('a, button, [role="tab"], li')].find((el) =>
+      tradeReader.openTradeCount(el.textContent) != null
+    );
+    const openTrades = tradeReader.openTradeCount(tradesNode?.textContent);
+    if (value == null && openTrades == null) return null;
     const freshness = document.querySelector(".caption-helper")?.textContent?.trim() || null;
 
-    const openTrades = tradesMatch ? Number(tradesMatch[1]) : null;
     return {
       url: location.href,
       floatingDisplay: display,
       floatingValue: value,
       openTrades,
-      openTradeKeys: globalThis.SignalStartTradeReader?.readOpenTradeKeys(document, openTrades) ?? null,
+      openTradeKeys: tradeReader.readOpenTradeKeys(document, openTrades),
       freshness,
       name: readName(),
-      capturedAt: Date.now()
+      capturedAt: performance.timeOrigin + performance.now()
     };
   }
 

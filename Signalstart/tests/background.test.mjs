@@ -202,6 +202,24 @@ test("test notification returns the actual notification API error", async () => 
   }
 });
 
+test("notification icons resolve from the extension root after an in-place update", async () => {
+  const originalManifest = chrome.runtime.getManifest;
+  const originalCreate = chrome.notifications.create;
+  let iconUrl;
+  chrome.runtime.getManifest = () => ({ icons: { "128": "release-1.5.7/icons/icon128.png" } });
+  chrome.notifications.create = async (id, options) => {
+    iconUrl = options.iconUrl;
+    return id;
+  };
+  try {
+    assert.deepEqual(await send("TEST_NOTIFICATION"), { ok: true });
+    assert.equal(iconUrl, "chrome-extension://test/release-1.5.7/icons/icon128.png");
+  } finally {
+    chrome.runtime.getManifest = originalManifest;
+    chrome.notifications.create = originalCreate;
+  }
+});
+
 test("test notification returns sound errors after the desktop notification is created", async () => {
   data.settings.playSound = true;
   chrome.runtime.sendMessage = async () => ({ error: "AudioContext could not be created." });
@@ -389,6 +407,59 @@ test("trade removals alert with or without visible rows and respect both alert s
   await send("SAVE_SETTINGS", { settings: { notificationsEnabled: true } });
   await live(0, 0);
   assert.equal(notifications.length, before + 3);
+});
+
+test("a Floating P/L update cannot discard a trade opening found by a poll", async () => {
+  await send("POLL_NOW");
+  await send("SAVE_SETTINGS", { settings: { alertOnLeaveZero: false, alertOnAnyChange: false } });
+  await live(0, 0);
+  const before = notifications.length;
+  const originalFetch = fetchImpl;
+  let finishFetch;
+  fetchImpl = () => new Promise(resolve => { finishFetch = resolve; });
+  const poll = send("POLL_NOW");
+  try {
+    await waitFor(() => finishFetch);
+    await live(25);
+    finishFetch(htmlResponse("$9.00", 1, [["30/11/2026", "EURUSD"]]));
+    await poll;
+    assert.equal(data.signals["123"].floatingValue, 25);
+    assert.equal(data.signals["123"].openTrades, 1);
+    assert.equal(notifications.length, before + 1);
+    assert.match(notifications.at(-1).options.title, /New trade opened/);
+  } finally {
+    finishFetch?.(htmlResponse("$0.00"));
+    fetchImpl = originalFetch;
+    await poll;
+  }
+});
+
+test("an Open Trades update from the page can close a trade without a Floating P/L value", async () => {
+  await live(25, 1);
+  const before = notifications.length;
+  await live(undefined, 0, []);
+  assert.equal(data.signals["123"].floatingValue, 25);
+  assert.equal(data.signals["123"].openTrades, 0);
+  assert.equal(notifications.length, before + 1);
+  assert.match(notifications.at(-1).options.title, /Trade removed/);
+});
+
+test("background polling reads the Open Trades badge when the count has its own element", async () => {
+  await live(0, 0);
+  const before = notifications.length;
+  const originalFetch = fetchImpl;
+  fetchImpl = async () => ({ ok: true, text: async () => `
+    <button role="tab" aria-controls="openTradesListData">Open Trades <span>(1)</span></button>
+    <button role="tab" aria-controls="openOrdersListData">Open Orders (8)</button>` });
+  try {
+    await send("POLL_NOW");
+    assert.equal(data.signals["123"].openTrades, 1);
+    assert.equal(data.signals["123"].floatingValue, 0);
+    assert.equal(notifications.length, before + 1);
+    assert.match(notifications.at(-1).options.title, /New trade opened/);
+  } finally {
+    fetchImpl = originalFetch;
+  }
 });
 
 test("desktop API failures preserve the latest signal stats and surface the error", async () => {

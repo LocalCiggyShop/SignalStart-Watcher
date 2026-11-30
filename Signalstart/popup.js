@@ -24,7 +24,11 @@ const testNotificationBtn = document.getElementById("testNotificationBtn");
 const testNotificationStatus = document.getElementById("testNotificationStatus");
 const settingsStatus = document.getElementById("settingsStatus");
 
-document.getElementById("versionLabel").textContent = `Version ${chrome.runtime.getManifest().version}`;
+const { action, version } = chrome.runtime.getManifest();
+const panelTitle = action?.default_title || document.title;
+document.title = panelTitle;
+document.getElementById("panelTitle").textContent = panelTitle;
+document.getElementById("versionLabel").textContent = `Version ${version}`;
 
 let searchTimer = 0;
 let searchRevision = 0;

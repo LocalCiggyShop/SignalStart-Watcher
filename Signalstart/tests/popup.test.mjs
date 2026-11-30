@@ -34,7 +34,7 @@ globalThis.document = { getElementById: element };
 globalThis.chrome = {
   storage: { onChanged: { addListener(fn) { storageChanged=fn; } } },
   runtime: {
-    getManifest() { return { version: "1.5.7" }; },
+    getManifest() { return { version: "1.5.8", action: { default_title: "SignalStart Watcher (dev)" } }; },
     async sendMessage(message) {
       if (message.type === "GET_STATE") return structuredClone(popupState);
       if (message.type === "SAVE_SETTINGS") {
@@ -50,11 +50,16 @@ globalThis.chrome = {
 
 await import("../popup.js");
 
+test("uses the build title in the panel heading and window title", () => {
+  assert.equal(element("panelTitle").textContent, "SignalStart Watcher (dev)");
+  assert.equal(document.title, "SignalStart Watcher (dev)");
+});
+
 test("drawdown starts disabled with a custom amount and keeps the displayed version", () => {
   assert.equal(element("alertOnDrawdown").checked, false);
   assert.equal(element("drawdownAmount").value, "100");
   assert.equal(element("drawdownAmount").disabled, true);
-  assert.equal(element("versionLabel").textContent, "Version 1.5.7");
+  assert.equal(element("versionLabel").textContent, "Version 1.5.8");
 });
 
 test("shows the actual error below the test button and allows another test", async () => {
