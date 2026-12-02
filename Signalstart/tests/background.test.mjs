@@ -27,6 +27,35 @@ let notificationPermission = "granted";
 let fetchImpl = async () => htmlResponse("$0.00");
 let browserWindows = [{ id: 1 }];
 let offscreenOpen = false;
+let telegramConnection;
+
+globalThis.indexedDB = {
+  open(name) {
+    assert.equal(name, "signalstart-telegram");
+    const request = {
+      result: {
+        transaction(storeName, mode, options) {
+          assert.equal(storeName, "connection");
+          if (mode === "readwrite") assert.equal(options.durability, "strict");
+          const transaction = {
+            objectStore() {
+              return {
+                get: () => ({ result: structuredClone(telegramConnection) }),
+                put: value => ({ result: (telegramConnection = structuredClone(value)) }),
+                delete: () => ({ result: (telegramConnection = undefined) })
+              };
+            }
+          };
+          queueMicrotask(() => transaction.oncomplete());
+          return transaction;
+        },
+        close() {}
+      }
+    };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  }
+};
 
 function htmlResponse(value, openTrades, openRows) {
   const table = openRows && `<table id="openTradesTable">
@@ -90,7 +119,8 @@ await import("../background.js");
 
 async function send(type, payload = {}) {
   return new Promise((resolve, reject) => {
-    const sender = type === "LIVE_STATS" ? { url: payload.payload.url } : {};
+    const sender = type === "LIVE_STATS" ? { url: payload.payload.url }
+      : type.endsWith("_TELEGRAM") ? { url: new URL("../popup.html", import.meta.url).href } : {};
     const keepOpen = listeners.message({ type, ...payload }, sender, resolve);
     if (keepOpen !== true) reject(new Error(`${type} did not keep its response open`));
   });
@@ -565,4 +595,65 @@ test("legacy MT5 settings and pause state cannot connect MT5 or pause alerts", a
   await live(0, 1);
   assert.match(notifications.at(-1).options.title, /New trade opened/);
   assert.equal(connections, 0);
+});
+
+test("pairs a private Telegram chat and forwards only selected alerts while enabled", async () => {
+  const token = "123456:example_bot_token";
+  let updates = [];
+  const messages = [];
+  const requests = [];
+  fetchImpl = async (url, options) => {
+    const method = url.slice(url.lastIndexOf("/") + 1);
+    assert.equal(url, `https://api.telegram.org/bot${token}/${method}`);
+    requests.push(method);
+    const result = method === "getMe" ? { is_bot: true, username: "watcher_bot" }
+      : method === "getUpdates" ? updates : {};
+    if (method === "sendMessage") messages.push(JSON.parse(options.body));
+    return Response.json({ ok: true, result });
+  };
+
+  assert.equal(listeners.message({ type: "GET_TELEGRAM" }, { url: signal.url }, () => {}), false);
+  assert.deepEqual(await send("GET_TELEGRAM"), { state: "disconnected" });
+  const pairing = await send("BEGIN_TELEGRAM", { token: ` ${token} ` });
+  const { code } = pairing;
+  assert.match(code, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(pairing, { state: "pairing", username: "watcher_bot", code });
+  assert.deepEqual(await send("GET_TELEGRAM"), pairing);
+  updates = [
+    { message: { text: "/start another-code", chat: { id: 100, type: "private" } } },
+    { message: { text: `/start ${code}`, chat: { id: -100, type: "group" } } }
+  ];
+  assert.match((await send("FINISH_TELEGRAM")).error, /press Start/);
+  updates.push({ message: { text: `/start ${code}`, chat: { id: 123, type: "private" } } });
+  assert.deepEqual(await send("FINISH_TELEGRAM"), { state: "connected", username: "watcher_bot", enabled: false });
+  assert.deepEqual(await send("TEST_TELEGRAM"), { ok: true });
+  assert.deepEqual(messages, [{ chat_id: 123, text: "This is a test alert from SignalStart Watcher." }]);
+  assert.equal(JSON.stringify(await send("GET_STATE")).includes(token), false);
+
+  await send("SAVE_SETTINGS", { settings: { notificationsEnabled: false, alertOnOpenTrades: true,
+    alertOnLeaveZero: false, alertOnAnyChange: false, alertOnDrawdown: false } });
+  await live(0, 0);
+  await live(0, 1);
+  assert.equal(messages.length, 1);
+
+  assert.equal((await send("TOGGLE_TELEGRAM", { enabled: true })).enabled, true);
+  const desktopCount = notifications.length;
+  await live(-20, 1);
+  assert.equal(messages.length, 1);
+  await live(-20, 0);
+  assert.deepEqual(messages.at(-1), {
+    chat_id: 123,
+    text: "Example: Trade removed\nOpen trades decreased from 1 to 0."
+  });
+  assert.equal(notifications.length, desktopCount);
+  assert.equal(data.signals["123"].lastKind, "open-trades");
+
+  await send("TOGGLE_TELEGRAM", { enabled: false });
+  await send("SAVE_SETTINGS", { settings: { notificationsEnabled: true } });
+  await live(-20, 1);
+  assert.equal(messages.length, 2);
+  assert.equal(notifications.length, desktopCount + 1);
+  assert.deepEqual(await send("DISCONNECT_TELEGRAM"), { state: "disconnected" });
+  assert.equal(telegramConnection, undefined);
+  assert.deepEqual(requests, ["getMe", "getUpdates", "getUpdates", "sendMessage", "sendMessage"]);
 });

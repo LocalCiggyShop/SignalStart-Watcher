@@ -11,9 +11,11 @@ import {
   percentChange
 } from "./shared.js";
 import { installAvailableUpdate } from "./browser-updater.js";
+import { handleTelegramMessage, sendTelegramAlert } from "./telegram.js";
 
 const ALARM_NAME = "signalstart-poll";
 const OFFSCREEN_URL = new URL("./offscreen.html", import.meta.url);
+const POPUP_URL = new URL("./popup.html", import.meta.url).href;
 const UPDATE_PAGES = ["popup.html", "updates.html"].map(page => new URL(page, import.meta.url).href);
 let pollingPromise = null;
 let offscreenCreating = null;
@@ -309,30 +311,39 @@ function applyStats(signal, stats, settings, source, afterSave, startedAt) {
   };
   if (decision.shouldAlert && !duplicateAlert) {
     afterSave.push(async () => {
-      let deliveredKind = null;
-      let failure = null;
-      try {
-        const current = await getState();
-        const tracked = current.signals[signal.id];
-        if (!current.monitoringPaused && tracked && tracked.enabled !== false) {
-          const latestDecision = evaluateAlert(previous, next, current.settings);
-          if (latestDecision.shouldAlert && await notify(updated, latestDecision, current.settings)) {
-            deliveredKind = latestDecision.kind;
-          }
-        }
-      }
-      catch (error) { failure = error; }
-      if (failure || deliveredKind) {
+      const current = await getState();
+      const tracked = current.signals[signal.id];
+      if (current.monitoringPaused || !tracked || tracked.enabled === false) return;
+      const latestDecision = evaluateAlert(previous, next, current.settings);
+      if (!latestDecision.shouldAlert) return;
+
+      const [desktop, telegram] = await Promise.allSettled([
+        notify(updated, latestDecision, current.settings),
+        sendTelegramAlert(updated, latestDecision, async () => {
+          const state = await getState();
+          const watched = state.signals[signal.id];
+          return !state.monitoringPaused && watched && watched.enabled !== false
+            && evaluateAlert(previous, next, state.settings).kind === latestDecision.kind;
+        })
+      ]);
+      const delivered = desktop.value === true || telegram.value === true;
+      const failures = [];
+      if (desktop.status === "rejected") failures.push(`Desktop notification failed: ${desktop.reason.message}`);
+      if (telegram.status === "rejected") failures.push(`Telegram notification failed: ${telegram.reason.message}`);
+      if (delivered || failures.length) {
         await updateSignals(currentSignals => {
           const current = currentSignals[signal.id];
           if (!current || current.floatingSampleAt !== updated.floatingSampleAt ||
               current.openTradesSampleAt !== updated.openTradesSampleAt) return { save: false };
-          if (failure) current.error = `Desktop notification failed: ${failure?.message || String(failure)}`;
-          else { current.lastAlertAt = Date.now(); current.lastKind = deliveredKind; }
+          if (failures.length) current.error = failures.join(" ");
+          if (delivered) {
+            current.lastAlertAt = Date.now();
+            current.lastKind = latestDecision.kind;
+          }
           return { save: true };
         });
       }
-      if (failure) throw failure;
+      if (desktop.status === "rejected") throw desktop.reason;
     });
   }
   return updated;
@@ -577,6 +588,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return respond(pollAll().then(() => ({ ok: true })));
     case "TEST_NOTIFICATION":
       return respond(testNotification());
+    case "GET_TELEGRAM":
+    case "BEGIN_TELEGRAM":
+    case "FINISH_TELEGRAM":
+    case "TOGGLE_TELEGRAM":
+    case "DISCONNECT_TELEGRAM":
+    case "TEST_TELEGRAM":
+      if (sender.url !== POPUP_URL) return false;
+      return respond(handleTelegramMessage(message));
     case "TEST_MT5":
       return respond(Promise.reject(new Error("The MT5 connection is currently unavailable.")));
     case "TICK":

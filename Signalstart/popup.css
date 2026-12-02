@@ -77,6 +77,7 @@ select { font: inherit; }
 button,
 input[type="search"],
 input[type="number"],
+input[type="password"],
 select { border-radius: 7px; }
 
 button {
@@ -99,6 +100,7 @@ button.remove:not(:disabled):hover { background: #fbeff1; }
 
 input[type="search"],
 input[type="number"],
+input[type="password"],
 select {
   min-height: 34px;
   border: 1px solid var(--border);
@@ -235,6 +237,9 @@ footer {
 .advanced { margin-top: 8px; }
 .advanced summary { color: var(--ink); font-weight: 600; cursor: pointer; }
 .advanced-fields { display: grid; gap: 6px; margin-top: 8px; }
+.advanced-fields.hidden { display: none; }
+#telegramSetup a { color: var(--accent-strong); }
+#telegramPairingCommand { overflow-wrap: anywhere; user-select: all; }
 
 .mt5-status {
   min-height: 33px;

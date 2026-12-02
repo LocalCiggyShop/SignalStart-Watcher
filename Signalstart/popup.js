@@ -23,6 +23,22 @@ const notifyToggleBtn = document.getElementById("notifyToggleBtn");
 const testNotificationBtn = document.getElementById("testNotificationBtn");
 const testNotificationStatus = document.getElementById("testNotificationStatus");
 const settingsStatus = document.getElementById("settingsStatus");
+const telegramState = document.getElementById("telegramState");
+const telegramToggleBtn = document.getElementById("telegramToggleBtn");
+const telegramSetup = document.getElementById("telegramSetup");
+const telegramForm = document.getElementById("telegramForm");
+const telegramToken = document.getElementById("telegramToken");
+const telegramBeginBtn = document.getElementById("telegramBeginBtn");
+const telegramPairing = document.getElementById("telegramPairing");
+const telegramBotLink = document.getElementById("telegramBotLink");
+const telegramBotName = document.getElementById("telegramBotName");
+const telegramPairingCommand = document.getElementById("telegramPairingCommand");
+const telegramConnectBtn = document.getElementById("telegramConnectBtn");
+const telegramCancelBtn = document.getElementById("telegramCancelBtn");
+const telegramConnected = document.getElementById("telegramConnected");
+const telegramTestBtn = document.getElementById("telegramTestBtn");
+const telegramDisconnectBtn = document.getElementById("telegramDisconnectBtn");
+const telegramFeedback = document.getElementById("telegramFeedback");
 
 const { action, version } = chrome.runtime.getManifest();
 const panelTitle = action?.default_title || document.title;
@@ -34,6 +50,8 @@ let searchTimer = 0;
 let searchRevision = 0;
 let settings = {};
 let testing = false;
+let telegram = {};
+let telegramBusy = false;
 const ruleInputs = { alertOnOpenTrades, alertOnLeaveZero, alertOnAnyChange, playSound };
 
 searchInput.addEventListener("input", () => {
@@ -95,18 +113,82 @@ testNotificationBtn.addEventListener("click", async () => {
   }
 });
 
+telegramForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  await telegramAction("BEGIN_TELEGRAM", { token: telegramToken.value }, { requestAccess: true });
+  if (telegram.state === "pairing") telegramToken.value = "";
+});
+telegramConnectBtn.addEventListener("click", () => telegramAction("FINISH_TELEGRAM"));
+telegramToggleBtn.addEventListener("click", () => {
+  const enabled = !telegram.enabled;
+  return telegramAction("TOGGLE_TELEGRAM", { enabled }, { requestAccess: enabled });
+});
+telegramTestBtn.addEventListener("click", () => telegramAction("TEST_TELEGRAM", {}, { requestAccess: true }));
+telegramCancelBtn.addEventListener("click", () => telegramAction("DISCONNECT_TELEGRAM"));
+telegramDisconnectBtn.addEventListener("click", () => telegramAction("DISCONNECT_TELEGRAM"));
+
 chrome.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes.settings) applySettings(changes.settings.newValue || {});
   if (changes.signals) renderSignals(changes.signals.newValue || {});
 });
 
+void telegramAction("GET_TELEGRAM");
 await send("RESUME_MONITORING");
 await loadState({ includeSettings: true });
 send("CHECK_FOR_UPDATE").then(result => {
   const status = result.error ?? (result.status === "permission" ? "Open Updates to restore folder access." : "");
   if (status) document.getElementById("updateStatus").textContent = status;
 });
+
+function renderTelegram() {
+  const connected = telegram.state === "connected";
+  const pairing = telegram.state === "pairing";
+  telegramState.textContent = connected ? `${telegram.enabled ? "On" : "Off"} · @${telegram.username}`
+    : pairing ? "Token saved · Waiting for pairing" : "Off";
+  telegramToggleBtn.setAttribute("aria-checked", String(connected && telegram.enabled === true));
+  telegramToggleBtn.disabled = telegramBusy || !connected;
+  telegramForm.classList.toggle("hidden", telegram.state !== "disconnected");
+  telegramPairing.classList.toggle("hidden", !pairing);
+  telegramConnected.classList.toggle("hidden", !connected);
+  if (pairing) {
+    telegramBotLink.href = `https://t.me/${telegram.username}?start=${telegram.code}`;
+    telegramBotName.textContent = `@${telegram.username}`;
+    telegramPairingCommand.textContent = `/start ${telegram.code}`;
+  }
+  for (const button of [telegramBeginBtn, telegramConnectBtn, telegramCancelBtn, telegramTestBtn, telegramDisconnectBtn]) {
+    button.disabled = telegramBusy;
+  }
+}
+
+async function telegramAction(type, payload, { requestAccess = false } = {}) {
+  if (telegramBusy) return;
+  telegramBusy = true;
+  renderTelegram();
+  telegramFeedback.classList.toggle("error", false);
+  telegramFeedback.textContent = type === "TEST_TELEGRAM" ? "Sending Telegram test…" : "";
+  try {
+    if (requestAccess && !await chrome.permissions.request({ origins: ["https://api.telegram.org/*"] })) {
+      throw new Error("Allow Telegram access in the browser to continue.");
+    }
+    const result = await send(type, payload);
+    if (result.error) throw new Error(result.error);
+    if (result.state) {
+      telegram = result;
+      if (result.state === "pairing") telegramSetup.open = true;
+    } else if (type === "TEST_TELEGRAM" && result.ok === true) {
+      telegramFeedback.textContent = "Test sent. Check your Telegram chat.";
+    } else {
+      throw new Error("No response from the Telegram connection.");
+    }
+  } catch (error) {
+    telegramFeedback.classList.toggle("error", true);
+    telegramFeedback.textContent = error.message;
+  } finally {
+    telegramBusy = false;
+    renderTelegram();
+  }
+}
 
 async function loadState({ includeSettings = false } = {}) {
   const next = await send("GET_STATE");

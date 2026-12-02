@@ -9,7 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 UPDATER = Path(__file__).resolve().parent
 DEV_SUFFIX = " (dev)"
 RUNTIME_FILES = (
-    "background.js", "shared.js", "trade-reader.js",
+    "background.js", "shared.js", "trade-reader.js", "telegram.js",
     "browser-updater.js", "update-config.js", "updates.html", "updates.js",
     "content.js", "content.css",
     "popup.html", "popup.js", "popup.css",

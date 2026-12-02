@@ -37,18 +37,51 @@
 
       <section class="card" aria-labelledby="alertsTitle">
         <div class="section-heading">
-          <h2 id="alertsTitle">Desktop alerts</h2>
-          <button id="testNotificationBtn" type="button" class="secondary">Send test</button>
+          <h2 id="alertsTitle">Alerts</h2>
+          <button id="testNotificationBtn" type="button" class="secondary">Test desktop</button>
         </div>
         <p id="testNotificationStatus" class="hint" role="status"></p>
         <div class="master-row">
           <div>
-            <strong>Notifications</strong>
+            <strong>Desktop notifications</strong>
             <p id="notifyStatus" class="hint" role="status">On</p>
           </div>
           <button id="notifyToggleBtn" type="button" class="switch" role="switch"
             aria-label="Desktop notifications" aria-checked="true"></button>
         </div>
+        <div class="master-row">
+          <div>
+            <strong>Send to Telegram</strong>
+            <p id="telegramState" class="hint" role="status"></p>
+          </div>
+          <button id="telegramToggleBtn" type="button" class="switch" role="switch" disabled
+            aria-label="Send selected alerts to Telegram" aria-checked="false"></button>
+        </div>
+        <details id="telegramSetup" class="advanced">
+          <summary>Telegram setup</summary>
+          <form id="telegramForm" class="advanced-fields hidden">
+            <p class="hint">Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> using <code>/newbot</code>, then paste its token below.</p>
+            <label for="telegramToken">Bot token</label>
+            <input id="telegramToken" type="password" autocomplete="off" spellcheck="false" required />
+            <button id="telegramBeginBtn" type="submit" class="secondary">Save token</button>
+          </form>
+          <div id="telegramPairing" class="hidden">
+            <p class="hint"><a id="telegramBotLink" target="_blank" rel="noopener noreferrer">Open your bot in Telegram</a> and press <strong>Start</strong>. To pair from your phone, send the command below to <strong id="telegramBotName"></strong>.</p>
+            <p class="hint"><code id="telegramPairingCommand"></code></p>
+            <p class="hint">Return here and select <strong>Connect</strong>.</p>
+            <div class="setup-actions">
+              <button id="telegramConnectBtn" type="button">Connect</button>
+              <button id="telegramCancelBtn" type="button" class="secondary">Cancel</button>
+            </div>
+          </div>
+          <div id="telegramConnected" class="hidden">
+            <div class="setup-actions">
+              <button id="telegramTestBtn" type="button" class="secondary">Send Telegram test</button>
+              <button id="telegramDisconnectBtn" type="button" class="secondary">Disconnect</button>
+            </div>
+          </div>
+        </details>
+        <p id="telegramFeedback" class="hint" role="status"></p>
 
         <div class="rules">
           <label class="rule">

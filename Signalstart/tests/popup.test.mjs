@@ -7,6 +7,8 @@ let transportError = null;
 const popupState = { settings: {}, signals: {} };
 const savedSettings = [];
 let storageChanged;
+let telegramPermission = true;
+let telegramState = { state: "disconnected" };
 
 function element(id) {
   if (!elements.has(id)) {
@@ -33,10 +35,28 @@ function element(id) {
 globalThis.document = { getElementById: element };
 globalThis.chrome = {
   storage: { onChanged: { addListener(fn) { storageChanged=fn; } } },
+  permissions: {
+    async request(permissions) {
+      assert.deepEqual(permissions, { origins: ["https://api.telegram.org/*"] });
+      return telegramPermission;
+    }
+  },
   runtime: {
-    getManifest() { return { version: "1.5.8", action: { default_title: "SignalStart Watcher (dev)" } }; },
+    getManifest() { return { version: "1.5.9", action: { default_title: "SignalStart Watcher (dev)" } }; },
     async sendMessage(message) {
       if (message.type === "GET_STATE") return structuredClone(popupState);
+      if (message.type === "GET_TELEGRAM") return telegramState;
+      if (message.type === "BEGIN_TELEGRAM") {
+        assert.equal(message.token, "123:example");
+        return telegramState = { state: "pairing", username: "watcher_bot", code: "example" };
+      }
+      if (message.type === "FINISH_TELEGRAM") {
+        return telegramState = { state: "connected", username: "watcher_bot", enabled: false };
+      }
+      if (message.type === "TOGGLE_TELEGRAM") {
+        return telegramState = { ...telegramState, enabled: message.enabled };
+      }
+      if (message.type === "TEST_TELEGRAM") return { ok: true };
       if (message.type === "SAVE_SETTINGS") {
         Object.assign(popupState.settings, structuredClone(message.settings));
         savedSettings.push(structuredClone(message.settings));
@@ -55,11 +75,45 @@ test("uses the build title in the panel heading and window title", () => {
   assert.equal(document.title, "SignalStart Watcher (dev)");
 });
 
+test("Telegram setup pairs before enabling its independent switch", async () => {
+  const toggle = element("telegramToggleBtn");
+  const form = element("telegramForm");
+  const token = element("telegramToken");
+  const feedback = element("telegramFeedback");
+  assert.equal(toggle.disabled, true);
+
+  token.value = "123:example";
+  telegramPermission = false;
+  await form.events.submit({ preventDefault() {} });
+  assert.match(feedback.textContent, /Allow Telegram access/);
+  assert.deepEqual(telegramState, { state: "disconnected" });
+
+  telegramPermission = true;
+  await form.events.submit({ preventDefault() {} });
+  assert.equal(element("telegramSetup").open, true);
+  assert.match(element("telegramState").textContent, /Token saved/);
+  assert.equal(element("telegramBotLink").href, "https://t.me/watcher_bot?start=example");
+  assert.equal(element("telegramPairingCommand").textContent, "/start example");
+  assert.equal(token.value, "");
+  assert.equal(toggle.disabled, true);
+
+  await element("telegramConnectBtn").events.click();
+  assert.equal(toggle.disabled, false);
+  assert.equal(toggle.attributes["aria-checked"], "false");
+  await element("telegramTestBtn").events.click();
+  assert.match(feedback.textContent, /Test sent/);
+  await toggle.events.click();
+  assert.equal(toggle.attributes["aria-checked"], "true");
+  await toggle.events.click();
+  assert.equal(toggle.attributes["aria-checked"], "false");
+  assert.equal(element("notifyToggleBtn").attributes["aria-checked"], "true");
+});
+
 test("drawdown starts disabled with a custom amount and keeps the displayed version", () => {
   assert.equal(element("alertOnDrawdown").checked, false);
   assert.equal(element("drawdownAmount").value, "100");
   assert.equal(element("drawdownAmount").disabled, true);
-  assert.equal(element("versionLabel").textContent, "Version 1.5.8");
+  assert.equal(element("versionLabel").textContent, "Version 1.5.9");
 });
 
 test("shows the actual error below the test button and allows another test", async () => {
