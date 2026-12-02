@@ -19,8 +19,9 @@ SignalStart Watcher on desktop Chrome and Brave
    for a release after it verifies it can write to the folder.
 
 The extension worker checks GitHub for a signed release at browser startup
-or when you open the popup. It stages the new files in the selected folder
-and reloads the extension in place. Refresh SignalStart analysis tabs
+or when you open the popup. To check on demand, click Check for updates
+at the bottom of the popup. The extension stages the new files in the
+selected folder and reloads in place. Refresh SignalStart analysis tabs
 that were already open after an update to resume live page reads.
 
 To update manually, extract the ZIP contents into your existing unpacked

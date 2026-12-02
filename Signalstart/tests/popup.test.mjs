@@ -6,6 +6,8 @@ let testResponse = { ok: true };
 let transportError = null;
 const popupState = { settings: {}, signals: {} };
 const savedSettings = [];
+let updateRequests = 0;
+let updateResponse = { status: "setup" };
 let storageChanged;
 let telegramPermission = true;
 let telegramState = { state: "disconnected" };
@@ -42,7 +44,7 @@ globalThis.chrome = {
     }
   },
   runtime: {
-    getManifest() { return { version: "1.5.9", action: { default_title: "SignalStart Watcher (dev)" } }; },
+    getManifest() { return { version: "1.5.10", action: { default_title: "SignalStart Watcher (dev)" } }; },
     async sendMessage(message) {
       if (message.type === "GET_STATE") return structuredClone(popupState);
       if (message.type === "GET_TELEGRAM") return telegramState;
@@ -57,6 +59,10 @@ globalThis.chrome = {
         return telegramState = { ...telegramState, enabled: message.enabled };
       }
       if (message.type === "TEST_TELEGRAM") return { ok: true };
+      if (message.type === "CHECK_FOR_UPDATE") {
+        updateRequests++;
+        return updateResponse;
+      }
       if (message.type === "SAVE_SETTINGS") {
         Object.assign(popupState.settings, structuredClone(message.settings));
         savedSettings.push(structuredClone(message.settings));
@@ -109,11 +115,44 @@ test("Telegram setup pairs before enabling its independent switch", async () => 
   assert.equal(element("notifyToggleBtn").attributes["aria-checked"], "true");
 });
 
+test("the footer explains update setup and checks and applies updates on demand", async () => {
+  const button = element("checkUpdatesBtn");
+  const status = element("updateStatus");
+  assert.equal(updateRequests, 1);
+  assert.match(status.textContent, /choose your installed extension folder/);
+
+  let finish;
+  updateResponse = new Promise(resolve => { finish = resolve; });
+  const check = button.events.click();
+  assert.equal(button.disabled, true);
+  assert.equal(status.textContent, "Checking for updates…");
+  await button.events.click();
+  assert.equal(updateRequests, 2);
+  finish({ status: "current" });
+  await check;
+  assert.equal(button.disabled, false);
+  assert.equal(status.textContent, "You’re up to date.");
+
+  updateResponse = { status: "permission" };
+  await button.events.click();
+  assert.match(status.textContent, /restore folder access/);
+
+  updateResponse = { error: "GitHub returned HTTP 503." };
+  await button.events.click();
+  assert.equal(status.textContent, updateResponse.error);
+  assert.equal(status.classList.contains("error"), true);
+
+  updateResponse = { status: "installed" };
+  await button.events.click();
+  assert.equal(status.textContent, "Update installed. Reloading…");
+  assert.equal(status.classList.contains("error"), false);
+});
+
 test("drawdown starts disabled with a custom amount and keeps the displayed version", () => {
   assert.equal(element("alertOnDrawdown").checked, false);
   assert.equal(element("drawdownAmount").value, "100");
   assert.equal(element("drawdownAmount").disabled, true);
-  assert.equal(element("versionLabel").textContent, "Version 1.5.9");
+  assert.equal(element("versionLabel").textContent, "Version 1.5.10");
 });
 
 test("shows the actual error below the test button and allows another test", async () => {

@@ -253,7 +253,12 @@ footer {
 footer {
   padding: 8px 13px;
   font-size: 12px;
+  flex-wrap: wrap;
+  row-gap: 5px;
 }
+
+#updateStatus { flex-basis: 100%; overflow-wrap: anywhere; }
+#updateStatus:empty { display: none; }
 
 @media (forced-colors: active) {
   .switch, .rule input[type="checkbox"] { border: 1px solid ButtonText; }

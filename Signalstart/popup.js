@@ -23,6 +23,8 @@ const notifyToggleBtn = document.getElementById("notifyToggleBtn");
 const testNotificationBtn = document.getElementById("testNotificationBtn");
 const testNotificationStatus = document.getElementById("testNotificationStatus");
 const settingsStatus = document.getElementById("settingsStatus");
+const checkUpdatesBtn = document.getElementById("checkUpdatesBtn");
+const updateStatus = document.getElementById("updateStatus");
 const telegramState = document.getElementById("telegramState");
 const telegramToggleBtn = document.getElementById("telegramToggleBtn");
 const telegramSetup = document.getElementById("telegramSetup");
@@ -133,13 +135,11 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
   if (changes.signals) renderSignals(changes.signals.newValue || {});
 });
 
+checkUpdatesBtn.addEventListener("click", checkForUpdates);
+void checkForUpdates();
 void telegramAction("GET_TELEGRAM");
 await send("RESUME_MONITORING");
 await loadState({ includeSettings: true });
-send("CHECK_FOR_UPDATE").then(result => {
-  const status = result.error ?? (result.status === "permission" ? "Open Updates to restore folder access." : "");
-  if (status) document.getElementById("updateStatus").textContent = status;
-});
 
 function renderTelegram() {
   const connected = telegram.state === "connected";
@@ -188,6 +188,24 @@ async function telegramAction(type, payload, { requestAccess = false } = {}) {
     telegramBusy = false;
     renderTelegram();
   }
+}
+
+async function checkForUpdates() {
+  if (checkUpdatesBtn.disabled) return;
+  checkUpdatesBtn.disabled = true;
+  updateStatus.classList.remove("error");
+  updateStatus.textContent = "Checking for updates…";
+  const result = await send("CHECK_FOR_UPDATE");
+  const messages = {
+    current: "You’re up to date.",
+    installed: "Update installed. Reloading…",
+    setup: "Open Updates to choose your installed extension folder.",
+    permission: "Open Updates to restore folder access."
+  };
+  const message = messages[result.status];
+  updateStatus.textContent = result.error || message || "The updater didn’t respond. Try again.";
+  updateStatus.classList.toggle("error", !!result.error || !message);
+  checkUpdatesBtn.disabled = false;
 }
 
 async function loadState({ includeSettings = false } = {}) {

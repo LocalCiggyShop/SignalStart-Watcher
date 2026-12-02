@@ -139,11 +139,12 @@
     </main>
 
     <footer>
-      <span id="updateStatus" role="status">Background checks pause when the browser closes.</span>
+      <button id="checkUpdatesBtn" type="button" class="secondary" aria-describedby="updateStatus">Check for updates</button>
       <span class="version-actions">
         <a href="updates.html" target="_blank" rel="noopener">Updates</a>
         <span id="versionLabel"></span>
       </span>
+      <p id="updateStatus" role="status"></p>
     </footer>
     <script src="popup.js" type="module"></script>
   </body>
