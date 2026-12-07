@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFile } from "node:fs/promises";
+import { runInThisContext } from "node:vm";
 
 const messages = [];
 const parts = new Map();
@@ -31,7 +33,7 @@ const tradeTable = {
 };
 
 globalThis.location = { href: "https://www.signalstart.com/analysis/example/123" };
-globalThis.window = { setTimeout, clearTimeout };
+globalThis.window = { setTimeout, clearTimeout, setInterval, clearInterval };
 globalThis.MutationObserver = class {
   constructor(callback) { this.callback = callback; observer = this; }
   observe() {}
@@ -115,4 +117,56 @@ test("reports open trades and row replacements even when Floating PL is unchange
   await waitFor(() => messages.length === count + 3);
   assert.equal(messages.at(-1).payload.openTrades, 0);
   assert.deepEqual(messages.at(-1).payload.openTradeKeys, []);
+});
+
+test("the extension-selected tab forwards complete direction observations with copy mode disabled", async context => {
+  const url = "https://www.signalstart.com/analysis/sample-fx/423987";
+  let sourceAt = Date.now() - 2500;
+  let paperCount = 0;
+  const paperMessages = [];
+  const tradeMessages = [];
+  const intervals = [];
+  context.mock.method(window, "setInterval", (...args) => {
+    const interval = setInterval(...args);
+    intervals.push(interval);
+    return interval;
+  });
+  context.after(() => intervals.forEach(clearInterval));
+  const caption = { querySelector: () => ({ getAttribute: () => new Date(sourceAt).toISOString() }) };
+  const count = { isConnected: true, get textContent() { return `Open Trades (${paperCount})`; } };
+  context.mock.method(document, "querySelector", selector => selector === ".caption-helper" ? caption : count);
+  context.mock.method(tradeTable, "querySelectorAll", selector => {
+    if (selector === "thead th") return [{ textContent: "Open Date" }, { textContent: "Symbol" }];
+    return paperCount === 1 ? [{ querySelectorAll: () => ["07/12/2026", "EURUSD"].map(
+      textContent => ({ textContent, querySelector: () => null })) }] : [];
+  });
+  context.mock.method(chrome.runtime, "sendMessage", (message, respond) => {
+    if (message.type === "GET_STATE") respond({
+      mt5DirectionSignalId: "423987", mt5Connection: { signalIds: ["423987"], copyTrades: false },
+      signals: { "423987": { enabled: true } }
+    });
+    else {
+      if (message.type === "LIVE_MT5_DIRECTION") paperMessages.push(message.payload);
+      if (message.type === "LIVE_MT5_TRADES") tradeMessages.push(message.payload);
+      respond({ ok: true });
+    }
+  });
+  location.href = url;
+  floatingDisplay = "$0.00";
+  runInThisContext(await readFile(new URL("../content.js", import.meta.url), "utf8"));
+  await waitFor(() => paperMessages.length === 1);
+  assert.equal(paperMessages[0].count, 0);
+  assert.equal(paperMessages[0].sourceAt, sourceAt);
+  sourceAt += 1000;
+  paperCount = 1;
+  floatingDisplay = "-$5.00";
+  observer.callback([{ target: caption }, { target: count }]);
+  await waitFor(() => paperMessages.length === 2);
+  assert.equal(tradeMessages.at(-1).rows[0].group, '["07/12/2026","EURUSD"]');
+  assert.deepEqual([paperMessages[1].count, paperMessages[1].pl, paperMessages[1].key],
+    [1, -5, '["07/12/2026","EURUSD"]']);
+  sourceAt += 1000;
+  observer.callback([{ target: caption }]);
+  await waitFor(() => paperMessages.length === 3);
+  assert.equal(paperMessages[2].pl, -5, "provider updates can preserve the same P/L");
 });

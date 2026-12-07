@@ -11,6 +11,7 @@ let updateResponse = { status: "setup" };
 let storageChanged;
 let telegramPermission = true;
 let telegramState = { state: "disconnected" };
+const disclosureState = {};
 
 function element(id) {
   if (!elements.has(id)) {
@@ -18,9 +19,13 @@ function element(id) {
     elements.set(id, {
       textContent: "",
       innerHTML: "",
+        dataset: {},
       disabled: false,
       events: {},
       attributes: {},
+        append() {},
+      querySelectorAll() { return []; },
+      replaceChildren() {},
       setAttribute(key, value) { this.attributes[key] = value; },
       classList: {
         remove(value) { classes.delete(value); },
@@ -36,7 +41,17 @@ function element(id) {
 
 globalThis.document = { getElementById: element };
 globalThis.chrome = {
-  storage: { onChanged: { addListener(fn) { storageChanged=fn; } } },
+  tabs: {
+    async getCurrent() {},
+    async create() {}
+  },
+  storage: {
+    local: {
+      async get(keys) { return Object.fromEntries(keys.map(key => [key, disclosureState[key]])); },
+      async set(values) { Object.assign(disclosureState, values); }
+    },
+    onChanged: { addListener(fn) { storageChanged=fn; } }
+  },
   permissions: {
     async request(permissions) {
       assert.deepEqual(permissions, { origins: ["https://api.telegram.org/*"] });
@@ -254,4 +269,201 @@ test("live statistics do not reset an interval while the user is editing it", ()
   element("changePercent").value = "12";
   storageChanged({ signals: { newValue: {} } }, "local");
   assert.equal(element("changePercent").value, "12");
+});
+
+test("MT5 starts empty and requires another manual choice after a folder fails", async context => {
+  const manifest = chrome.runtime.getManifest();
+  context.mock.method(chrome.runtime, "getManifest", () => ({ ...manifest, name: "SignalStart Floating PL Watcher" }));
+  const sendMessage = chrome.runtime.sendMessage;
+  const folders = new Map();
+  let currentTab = { id: 1 };
+  const openedTabs = [];
+  context.mock.method(chrome.tabs, "getCurrent", async () => currentTab);
+  context.mock.method(chrome.tabs, "create", async ({ url }) => openedTabs.push(url));
+  context.mock.method(chrome.runtime, "sendMessage", async message => {
+    if (message.type !== "CONNECT_MT5") return sendMessage(message);
+    if (message.selectionId) {
+      const pending = folders.get("pendingFolder");
+      assert.equal(message.selectionId, pending.id);
+      if (!linked) return { error: "MT5 has not written receiver.tsv in the selected folder." };
+      folders.set("folder", pending);
+      folders.delete("pendingFolder");
+    }
+    popupState.mt5Status = { state: "ready", folder: folders.get("folder").folder.name };
+    storageChanged({ mt5Status: { newValue: popupState.mt5Status } }, "local");
+    return { ok: true };
+  });
+
+  const previousWindow = globalThis.window;
+  const previousIndexedDB = globalThis.indexedDB;
+  context.after(() => {
+    globalThis.window = previousWindow;
+    globalThis.indexedDB = previousIndexedDB;
+    delete popupState.mt5Status;
+  });
+  globalThis.indexedDB = {
+    open() {
+      const request = { result: {
+        close() {},
+        transaction() {
+          const transaction = { objectStore: () => ({
+            get: key => {
+              const request = { result: folders.get(key) };
+              queueMicrotask(() => request.onsuccess?.());
+              return request;
+            },
+            put: (value, key) => folders.set(key, value),
+            delete: key => folders.delete(key)
+          }) };
+          queueMicrotask(() => queueMicrotask(() => transaction.oncomplete()));
+          return transaction;
+        }
+      } };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    }
+  };
+  let writePermission = "prompt";
+  let permissionRequests = 0;
+  let linked = false;
+  const defaultFolder = {
+    name: "SignalStart MT5",
+    async queryPermission() { return writePermission; },
+    async requestPermission(options) {
+      assert.equal(options.mode, "readwrite");
+      permissionRequests++;
+      return writePermission = "granted";
+    },
+    async getFileHandle(name) {
+      assert.equal(name, "receiver.tsv");
+      if (!linked) throw new DOMException("Missing marker", "NotFoundError");
+      return { getFile: async () => new Blob(["SSB5\t12345\tDemo\r\n"]) };
+    }
+  };
+  const customFolder = { ...defaultFolder, name: "MT5 Demo Trades" };
+  let selection = defaultFolder;
+  const starts = [];
+  globalThis.window = {
+    async showDirectoryPicker(options) {
+      assert.equal(options.id, undefined);
+      starts.push(options.startIn);
+      return selection;
+    }
+  };
+
+  await import("../popup.js?mt5-folder-first-use");
+  const access = element("mt5FolderAccess");
+  const choose = element("mt5ChooseFolder");
+  const location = element("mt5FolderLocation");
+  assert.equal(location.textContent, "No trade folder selected");
+  assert.equal(access.classList.contains("hidden"), true);
+
+  await choose.events.click();
+  assert.equal(folders.get("pendingFolder").folder, defaultFolder);
+  assert.match(element("mt5Feedback").textContent, /approve SignalStart MT5/);
+  assert.equal(folders.has("folder"), false);
+
+  await import("../popup.js?mt5-folder-awaiting-approval");
+  await access.events.click();
+  assert.match(element("mt5Feedback").textContent, /not written receiver.tsv/);
+  assert.equal(folders.has("pendingFolder"), false);
+  assert.equal(location.textContent, "No trade folder selected");
+  assert.equal(access.classList.contains("hidden"), true);
+
+  linked = true;
+  await choose.events.click();
+  assert.equal(folders.get("folder").folder, defaultFolder);
+  assert.equal(location.textContent, "Trade folder · SignalStart MT5");
+
+  popupState.mt5Status = { state: "permission", folder: defaultFolder.name,
+    error: "Restore folder access. Choose Allow on every visit if your browser offers it." };
+  currentTab = undefined;
+  await import("../popup.js?mt5-permission-toolbar");
+  writePermission = "prompt";
+  assert.equal(location.textContent, "Trade folder · SignalStart MT5");
+  assert.equal(access.classList.contains("hidden"), false);
+  assert.match(element("mt5Status").textContent, /Allow on every visit/);
+  const prompts = permissionRequests;
+  const picked = starts.length;
+  await access.events.click();
+  assert.equal(openedTabs.length, 1);
+  assert.ok(openedTabs[0].endsWith("/popup.html"));
+  assert.equal(permissionRequests, prompts, "toolbar delegates consent to a regular tab");
+
+  currentTab = { id: 2 };
+  await import("../popup.js?mt5-permission-tab");
+  await access.events.click();
+  assert.equal(permissionRequests, prompts + 1, "the tab opens the native permission request");
+  assert.equal(starts.length, picked, "restore keeps the saved folder");
+
+  popupState.mt5Status = { state: "error", folder: defaultFolder.name, error: "The snapshot is busy." };
+  storageChanged({ mt5Status: { newValue: popupState.mt5Status } }, "local");
+  assert.equal(access.textContent, "Retry connection");
+  await access.events.click();
+  assert.equal(permissionRequests, prompts + 1, "retry does not request an existing grant");
+
+  folders.delete("folder");
+  popupState.mt5Status = { state: "setup", folderCleared: true, error: "The default folder is unavailable." };
+  storageChanged({ mt5Status: { newValue: popupState.mt5Status } }, "local");
+  assert.equal(location.textContent, "No trade folder selected");
+  assert.equal(access.classList.contains("hidden"), true);
+
+  selection = customFolder;
+  await choose.events.click();
+  assert.equal(folders.get("folder").folder, customFolder);
+  assert.equal(location.textContent, "Trade folder · MT5 Demo Trades");
+
+  await import("../popup.js?mt5-folder-reopened");
+  assert.equal(access.classList.contains("hidden"), true);
+  assert.equal(choose.disabled, false);
+  await choose.events.click();
+  assert.deepEqual(starts, ["documents", "documents", "documents", customFolder]);
+});
+
+test("watchlist and MT5 detail toggles restore their last state when the popup reopens", async context => {
+  const manifest = chrome.runtime.getManifest();
+  context.mock.method(chrome.runtime, "getManifest", () => ({ ...manifest, name: "SignalStart Watcher (dev)" }));
+  const list = element("signalList");
+  const watch = element("watchlistToggle");
+  const mt5 = element("mt5DetailsToggle");
+  let rendered = [];
+  let index = 0;
+  document.createElement = () => {
+    const row = element(`disclosure-test-row-${index++}`);
+    row.querySelector = selector => element(`disclosure-test-cell-${index++}-${selector}`);
+    row.dataset = {};
+    return row;
+  };
+  list.appendChild = row => rendered.push(row);
+  popupState.signals = Object.fromEntries(["1", "2", "3", "4"].map(id => [id, {
+    id, name: `Signal ${id}`, floatingValue: 0, enabled: true
+  }]));
+  context.after(() => {
+    delete document.createElement;
+    delete list.appendChild;
+    popupState.signals = {};
+    delete disclosureState.watchlistExpanded;
+    delete disclosureState.mt5DetailsExpanded;
+  });
+
+  await import("../popup.js?disclosure-initial");
+  assert.equal(rendered.length, 2);
+  assert.equal(watch.textContent, "Show more (2)");
+  rendered = [];
+  watch.events.click();
+  assert.equal(rendered.length, 4);
+  assert.equal(watch.textContent, "Show less");
+  mt5.events.click();
+  assert.deepEqual(disclosureState, { watchlistExpanded: true, mt5DetailsExpanded: false });
+
+  rendered = [];
+  await import("../popup.js?disclosure-reopened");
+  assert.equal(rendered.length, 4);
+  assert.equal(mt5.attributes["aria-expanded"], "false");
+  assert.equal(element("mt5Details").classList.contains("hidden"), true);
+  rendered = [];
+  watch.events.click();
+  mt5.events.click();
+  assert.equal(rendered.length, 2);
+  assert.deepEqual(disclosureState, { watchlistExpanded: false, mt5DetailsExpanded: true });
 });

@@ -78,6 +78,7 @@ button,
 input[type="search"],
 input[type="number"],
 input[type="password"],
+input[readonly],
 select { border-radius: 7px; }
 
 button {
@@ -101,6 +102,7 @@ button.remove:not(:disabled):hover { background: #fbeff1; }
 input[type="search"],
 input[type="number"],
 input[type="password"],
+input[readonly],
 select {
   min-height: 34px;
   border: 1px solid var(--border);
@@ -179,6 +181,18 @@ footer {
 .meta { display: block; font-weight: 400; }
 .signal-actions { display: flex; gap: 4px; }
 .signal-actions button { min-height: 28px; padding: 3px 7px; font-size: 12px; }
+button.disclosure {
+  width: 100%;
+  margin-top: 8px;
+  text-align: left;
+  white-space: normal;
+}
+button.disclosure::after {
+  content: "▾";
+  float: right;
+  margin-left: 8px;
+}
+button.disclosure[aria-expanded="false"]::after { content: "▸"; }
 .pl { color: var(--muted); font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
 .pl.up { color: var(--accent-strong); }
 .pl.down { color: var(--error); }
@@ -249,6 +263,11 @@ footer {
   border-radius: 8px;
   font-size: 13px;
 }
+.mt5-status.hidden { display: none; }
+#mt5Sources { min-width: 0; margin: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; }
+#mt5SignalChoices { display: grid; max-height: 134px; overflow-y: auto; }
+.mt5-source { display: flex; align-items: center; gap: 7px; min-height: 29px; overflow-wrap: anywhere; }
+.mt5-source input { flex: none; margin: 0; }
 
 footer {
   padding: 8px 13px;

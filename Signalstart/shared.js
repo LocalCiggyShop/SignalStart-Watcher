@@ -100,20 +100,19 @@ function extractLabeledValue(html, label) {
   };
 }
 
-function openTradeKeysFromHtml(html, count) {
-  if (count === 0) return [];
-  if (!Number.isSafeInteger(count) || count <= 0) return null;
-  const table = html.match(/<table\b[^>]*\sid\s*=\s*["']openTradesTable["'][^>]*>([\s\S]*?)<\/table>/i)?.[1];
+function tradeTableFromHtml(html, id) {
+  const pattern = new RegExp(`<table\\b[^>]*\\sid\\s*=\\s*["']${id}["'][^>]*>([\\s\\S]*?)<\\/table>`, "i");
+  const table = html.match(pattern)?.[1];
   const head = table?.match(/<thead\b[^>]*>([\s\S]*?)<\/thead>/i)?.[1];
   const body = table?.match(/<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i)?.[1];
-  if (!head || !body) return null;
+  if (!head || !body) return { headers: [], rows: [] };
 
   const cellText = ([, content]) => decodeHtmlEntities(content.replace(/<[^>]+>/g, ""));
   const headers = Array.from(head.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi), cellText);
   const rows = Array.from(body.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi), ([, row]) =>
     Array.from(row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi), cellText)
   );
-  return globalThis.SignalStartTradeReader.openTradeKeysFromRows(headers, rows, count);
+  return { headers, rows };
 }
 
 export function parseStatsFromHtml(html) {
@@ -131,12 +130,16 @@ export function parseStatsFromHtml(html) {
 
   let name = nameMatch ? decodeHtmlEntities(nameMatch[1]).trim() : "";
   name = name.replace(/\s*Forex Signals\s*$/i, "").trim();
+  const reader = globalThis.SignalStartTradeReader;
+  const openTable = openTrades > 0 ? tradeTableFromHtml(html, "openTradesTable") : { headers: [], rows: [] };
+  const history = tradeTableFromHtml(html, "historyTable");
 
   return {
     floatingDisplay: floating?.display ?? null,
     floatingValue: floating?.value ?? null,
     openTrades,
-    openTradeKeys: openTradeKeysFromHtml(html, openTrades),
+    ...reader.openTradeDetailsFromRows(openTable.headers, openTable.rows, openTrades),
+    latestClosedTrade: reader.latestClosedTradeFromRows(history.headers, history.rows),
     freshness: freshnessMatch ? decodeHtmlEntities(freshnessMatch[1]).trim() : null,
     name: name || null
   };
@@ -412,6 +415,34 @@ export async function fetchSignalStats(url, { signal } = {}) {
   const stats = parseStatsFromHtml(html);
   if (!stats) {
     throw new Error("Could not find Floating P/L or Open Trades on that page");
+  }
+  if (!stats.latestClosedTrade && !stats.openTradeSymbols?.length) {
+    const pager = html.match(/<input\b[^>]*\bid\s*=\s*["']pageNumInputhistoryListData["'][^>]*>/i)?.[0] || "";
+    const pagination = decodeHtmlEntities(pager).match(/\bpt=4&sb=28&st=2&ts=(\d+)&id=(\d+)\b/);
+    const total = pagination?.[2] === parsed.id ? Number(pagination[1]) : 0;
+    if (Number.isSafeInteger(total) && total > 10) {
+      try {
+        // Use the same newest-first History view as the site's 100-record option.
+        const pageSize = 100;
+        const pageUrl = new URL("/paging.html", parsed.url);
+        for (let page = 1; page <= Math.ceil(total / pageSize); page++) {
+          if (signal?.aborted) break;
+          pageUrl.search = new URLSearchParams({
+            pt: "4", sb: "28", st: "2", ts: String(total), id: parsed.id, p: String(page), ps: String(pageSize)
+          }).toString();
+          const response = await fetch(pageUrl.href, {
+            cache: "no-store", credentials: "include", signal, headers: { "X-Requested-With": "XMLHttpRequest" }
+          });
+          if (!response.ok) break;
+          const { headers, rows } = tradeTableFromHtml(await response.text(), "historyTable");
+          if (!rows.length) break;
+          stats.latestClosedTrade = globalThis.SignalStartTradeReader.latestClosedTradeFromRows(headers, rows);
+          if (stats.latestClosedTrade) break;
+        }
+      } catch {
+        // Signal monitoring can still use the main page when the History request is unavailable.
+      }
+    }
   }
   return { ...parsed, ...stats };
 }

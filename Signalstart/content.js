@@ -14,6 +14,15 @@
   let contextInvalidated = false;
   let monitoringPaused = "";
   let stateRevision = 0;
+  let copySelected = false;
+  let directionSelected = false;
+  let lastDirectionReport;
+  let copyTimer = 0;
+  let copyRowsDirty = true;
+  let copyReport;
+  let copyTable;
+  let lastCopyReportAt = 0;
+  let sourceSample;
 
   ui.button.addEventListener("click", async () => {
     if (contextInvalidated) {
@@ -49,12 +58,29 @@
     }
   }
 
+  chrome.runtime?.onMessage?.addListener((message, sender) => {
+    if (message?.type !== "REFRESH_MT5_SOURCE" || sender.id !== chrome.runtime.id || !watching || !copySelected) return;
+    copyRowsDirty = true;
+    readAndReport();
+  });
+
+  window.addEventListener?.("offline", () => {
+    copyRowsDirty = true;
+    reportCopyRows();
+    if (directionSelected) readAndReport();
+  });
+  window.addEventListener?.("online", () => {
+    copyRowsDirty = true;
+    readAndReport();
+  });
+
   function onStorageChanged(changes, area) {
     if (area !== "local" || !runtimeAvailable()) return;
-    if (changes.signals || changes.monitoringPaused) stateRevision++;
+    if (changes.signals || changes.monitoringPaused || changes.mt5Connection || changes.mt5Status) stateRevision++;
     if (changes.monitoringPaused) monitoringPaused = changes.monitoringPaused.newValue === "browser" ? "browser" : "";
     if (changes.signals) watchedSignal = changes.signals.newValue?.[parsed.id];
     if (changes.signals || changes.monitoringPaused) applyWatchState();
+    if (changes.mt5Connection || changes.mt5Status) void refreshWatchState();
   }
 
   function runtimeAvailable() {
@@ -122,10 +148,15 @@
     try {
       const state = await sendMessage({ type: "GET_STATE" });
       if (!runtimeAvailable()) return;
-      if (revision !== stateRevision) return;
+      if (revision !== stateRevision) return refreshWatchState();
       monitoringPaused = state?.monitoringPaused || "";
+      const directionWasSelected = directionSelected;
+      directionSelected = state?.mt5DirectionSignalId === parsed.id;
+      copySelected = directionSelected || isCopySelected(state?.mt5Connection);
+      if (!directionSelected) lastDirectionReport = undefined;
       watchedSignal = state?.signals?.[parsed.id];
       applyWatchState();
+      if (watching && directionSelected && !directionWasSelected) readAndReport();
     } catch {
       if (contextInvalidated) return;
       ui.status.textContent = "Watcher unavailable";
@@ -151,17 +182,61 @@
   function syncLiveWatchers() {
     if (watching) startLiveWatchers();
     else stopLiveWatchers();
+    syncCopyWatcher();
+  }
+
+  function isCopySelected(connection) {
+    return connection?.copyTrades === true && (connection.signalIds ?? [connection.signalId]).includes(parsed.id);
+  }
+
+  function syncCopyWatcher() {
+    if (!watching || !copySelected) {
+      if (copyTimer) window.clearInterval(copyTimer);
+      copyTimer = 0;
+    } else if (!copyTimer) {
+      copyRowsDirty = true;
+      copyTimer = window.setInterval(reportCopyRows, 5000);
+      readAndReport();
+    }
+  }
+
+  function reportCopyRows() {
+    if (!watching || !copySelected || !runtimeAvailable()) return;
+    const capturedAt = performance.timeOrigin + performance.now();
+    if (!copyRowsDirty && capturedAt - lastCopyReportAt < 4900) return;
+    const reader = globalThis.SignalStartTradeReader;
+    const sample = reader.sourceSample(document.querySelector(".caption-helper"), capturedAt, sourceSample);
+    // Retain the last relative anchor when the caption temporarily disappears.
+    if (sample) sourceSample = sample;
+    const online = globalThis.navigator?.onLine !== false;
+    if (copyRowsDirty) {
+      const count = reader.openTradeCount(tradesNode?.isConnected ? tradesNode.textContent : null);
+      copyTable = document.getElementById("openTradesListData");
+      copyReport = { count, rows: reader.readCopyRows(document, count) };
+      copyRowsDirty = false;
+    }
+    lastCopyReportAt = capturedAt;
+    void sendMessage({ type: "LIVE_MT5_TRADES",
+      payload: { url: location.href, ...copyReport, capturedAt, sourceAt: online ? sample?.at : null, online } })
+      .catch(() => {});
   }
 
   function startLiveWatchers() {
     if (observer || !runtimeAvailable()) return;
     observer = new MutationObserver((mutations) => {
       if (!runtimeAvailable()) return;
-      const roots = [floatingNode, tradesNode, document.getElementById("openTradesListData")].filter(Boolean);
+      const table = document.getElementById("openTradesListData");
+      const caption = document.querySelector(".caption-helper");
+      const affected = (target, root) => root && (root.isConnected === false || root === target ||
+        root.contains?.(target) || target.contains?.(root) || !root.contains);
+      const relevant = mutations.filter(({ target }) => !ui.root.contains(target));
+      if (copySelected && (table !== copyTable ||
+          relevant.some(({ target }) => affected(target, tradesNode) || affected(target, table)))) {
+        copyRowsDirty = true;
+      }
       const lookingForStats = !floatingNode?.isConnected || !tradesNode?.isConnected;
-      if (!readTimer && mutations.some(({ target }) => !ui.root.contains(target) &&
-        (lookingForStats || roots.some(root => root.isConnected === false || root === target ||
-          root.contains?.(target) || target.contains?.(root) || !root.contains)))) {
+      if (!readTimer && relevant.some(({ target }) => lookingForStats || affected(target, floatingNode) ||
+          affected(target, tradesNode) || affected(target, table) || affected(target, caption))) {
         // Bound batching latency even if unrelated page animations never stop.
         readTimer = window.setTimeout(readAndReport, 25);
       }
@@ -169,6 +244,8 @@
     observer.observe(document.documentElement, {
       childList: true,
       characterData: true,
+      attributes: true,
+      attributeFilter: ["class", "data-trade-id", "data-content", "datetime"],
       subtree: true
     });
     readAndReport();
@@ -181,6 +258,32 @@
     readTimer = 0;
     lastFloatingReport = null;
     lastTradeReport = null;
+    lastDirectionReport = undefined;
+    if (copyTimer) window.clearInterval(copyTimer);
+    copyTimer = 0;
+    copyRowsDirty = true;
+    copyReport = undefined;
+    lastCopyReportAt = 0;
+  }
+
+  function reportDirectionStats(stats) {
+    if (!directionSelected) return;
+    const capturedAt = stats?.capturedAt ?? (performance.timeOrigin + performance.now());
+    const online = globalThis.navigator?.onLine !== false;
+    const sample = globalThis.SignalStartTradeReader.sourceSample(
+      document.querySelector(".caption-helper"), capturedAt, sourceSample);
+    if (sample) sourceSample = sample;
+    const sourceAt = online && sample && capturedAt - sample.at < 30_000 ? sample.at : null;
+    const key = stats?.openTradeKeys?.length === 1 ? stats.openTradeKeys[0] : null;
+    const count = stats?.openTrades;
+    const pl = stats?.floatingValue;
+    const report = JSON.stringify([sourceAt, count, key, pl]);
+    if (lastDirectionReport === report) return;
+    lastDirectionReport = report;
+    void sendMessage({ type: "LIVE_MT5_DIRECTION",
+      payload: { url: location.href, capturedAt, sourceAt, count, key, pl } })
+      .then(result => { if (result?.error && lastDirectionReport === report) lastDirectionReport = undefined; })
+      .catch(() => { if (lastDirectionReport === report) lastDirectionReport = undefined; });
   }
 
   function renderPnl(display, value) {
@@ -194,14 +297,17 @@
     readTimer = 0;
     if (!watching || !runtimeAvailable()) return;
     const stats = readStats();
+    reportCopyRows();
+    reportDirectionStats(stats);
     if (!stats) return;
-    const { floatingDisplay, floatingValue, openTrades, openTradeKeys, ...payload } = stats;
+    const { floatingDisplay, floatingValue, openTrades, openTradeKeys, openTradeSymbols, ...payload } = stats;
     const floatingChanged = floatingValue != null && floatingValue !== lastFloatingReport;
     const keys = openTradeKeys && JSON.stringify(openTradeKeys);
+    const symbols = openTradeSymbols && JSON.stringify(openTradeSymbols);
     const tradesChanged = openTrades != null && (openTrades !== lastTradeReport?.count ||
-      (keys != null && keys !== lastTradeReport.keys));
+      (keys != null && keys !== lastTradeReport.keys) || symbols !== lastTradeReport?.symbols);
     if (!floatingChanged && !tradesChanged) return;
-    const tradeReport = tradesChanged ? { count: openTrades, keys } : null;
+    const tradeReport = tradesChanged ? { count: openTrades, keys, symbols } : null;
     if (floatingChanged) {
       renderPnl(floatingDisplay, floatingValue);
       lastFloatingReport = floatingValue;
@@ -209,7 +315,7 @@
     }
     if (tradesChanged) {
       lastTradeReport = tradeReport;
-      Object.assign(payload, { openTrades, openTradeKeys });
+      Object.assign(payload, { openTrades, openTradeKeys, openTradeSymbols });
     }
     const retryOnNextRead = () => {
       if (floatingChanged && lastFloatingReport === floatingValue) lastFloatingReport = null;
@@ -244,7 +350,7 @@
       floatingDisplay: display,
       floatingValue: value,
       openTrades,
-      openTradeKeys: tradeReader.readOpenTradeKeys(document, openTrades),
+      ...tradeReader.readOpenTradeDetails(document, openTrades),
       freshness,
       name: readName(),
       capturedAt: performance.timeOrigin + performance.now()

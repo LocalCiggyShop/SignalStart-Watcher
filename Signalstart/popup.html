@@ -32,6 +32,7 @@
           <span id="watchCount" class="count"></span>
         </div>
         <ul id="signalList" class="signals"></ul>
+        <button id="watchlistToggle" type="button" class="secondary disclosure hidden" aria-controls="signalList" aria-expanded="false">Show more</button>
         <p id="emptyState" class="empty">Search above or open a SignalStart analysis page to start watching.</p>
       </section>
 
@@ -135,7 +136,39 @@
         <p id="settingsStatus" class="hint error" role="status"></p>
       </section>
 
-      <aside class="mt5-status"><span>MT5 connection</span><span>Unavailable</span></aside>
+      <aside id="mt5Unavailable" class="mt5-status"><span>MT5 connection</span><span>Unavailable</span></aside>
+      <section id="mt5Connection" class="card hidden" aria-labelledby="mt5Title">
+        <div class="section-heading">
+          <h2 id="mt5Title">MT5 connection</h2>
+          <button id="testMt5Btn" type="button" class="secondary" disabled>Test MT5 alert</button>
+        </div>
+        <div class="advanced-fields">
+          <p id="mt5FolderLocation" class="hint"></p>
+          <button id="mt5FolderAccess" type="button" class="hidden" aria-describedby="mt5FolderLocation" disabled>Allow folder access</button>
+          <button id="mt5ChooseFolder" type="button" class="secondary" aria-describedby="mt5FolderLocation" disabled>Choose MT5 trade folder</button>
+          <fieldset id="mt5Sources" disabled>
+            <legend>Signals to send to MT5</legend>
+            <div id="mt5SignalChoices"></div>
+            <p id="mt5NoSignals" class="hint">Watch a signal to select it here.</p>
+          </fieldset>
+          <label class="select-row">
+            Receiver check (minutes)
+            <input id="mt5CheckMinutes" type="number" min="1" max="60" step="1" value="1" disabled />
+          </label>
+          <label class="rule">
+            <span>Copy new trades to MT5</span>
+            <input id="mt5CopyTrades" type="checkbox" role="switch" disabled />
+          </label>
+        </div>
+        <button id="mt5DetailsToggle" type="button" class="secondary disclosure" aria-controls="mt5Details" aria-expanded="true">
+          <span id="mt5Status" role="status">MT5 status</span>
+        </button>
+        <div id="mt5Details">
+          <p id="mt5Feedback" class="hint" role="status"></p>
+          <ul id="mt5CopyStatus" class="signals" aria-label="Signal copying status" aria-live="polite"></ul>
+          <ul id="mt5TradeResults" class="signals" aria-label="Recent MT5 trade results"></ul>
+        </div>
+      </section>
     </main>
 
     <footer>

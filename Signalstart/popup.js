@@ -1,4 +1,6 @@
 import { DEFAULT_SETTINGS, parseAnalysisUrl, searchSignals, isZero, formatPercent, pollMinutesFromSettings } from "./shared.js";
+import { discardMt5FolderSelection, mt5Available, mt5CheckMinutes, mt5SignalIds, readMt5FolderSetup,
+  rememberMt5Folder } from "./mt5-file-bridge.js";
 
 const searchInput = document.getElementById("searchInput");
 const searchResults = document.getElementById("searchResults");
@@ -6,6 +8,7 @@ const searchStatus = document.getElementById("searchStatus");
 const trackPageBtn = document.getElementById("trackPageBtn");
 const refreshBtn = document.getElementById("refreshBtn");
 const signalList = document.getElementById("signalList");
+const watchlistToggle = document.getElementById("watchlistToggle");
 const emptyState = document.getElementById("emptyState");
 const watchCount = document.getElementById("watchCount");
 const alertOnLeaveZero = document.getElementById("alertOnLeaveZero");
@@ -41,8 +44,26 @@ const telegramConnected = document.getElementById("telegramConnected");
 const telegramTestBtn = document.getElementById("telegramTestBtn");
 const telegramDisconnectBtn = document.getElementById("telegramDisconnectBtn");
 const telegramFeedback = document.getElementById("telegramFeedback");
+const mt5Sources = document.getElementById("mt5Sources");
+const mt5SignalChoices = document.getElementById("mt5SignalChoices");
+const mt5NoSignals = document.getElementById("mt5NoSignals");
+const mt5Interval = document.getElementById("mt5CheckMinutes");
+const mt5ChooseFolder = document.getElementById("mt5ChooseFolder");
+const mt5FolderLocation = document.getElementById("mt5FolderLocation");
+const mt5FolderAccess = document.getElementById("mt5FolderAccess");
+const testMt5Btn = document.getElementById("testMt5Btn");
+const mt5Status = document.getElementById("mt5Status");
+const mt5DetailsToggle = document.getElementById("mt5DetailsToggle");
+const mt5Details = document.getElementById("mt5Details");
+const mt5Feedback = document.getElementById("mt5Feedback");
+const mt5CopyTrades = document.getElementById("mt5CopyTrades");
+const mt5CopyStatus = document.getElementById("mt5CopyStatus");
+const mt5TradeResults = document.getElementById("mt5TradeResults");
 
-const { action, version } = chrome.runtime.getManifest();
+const manifest = chrome.runtime.getManifest();
+const { action, version } = manifest;
+const mt5Enabled = mt5Available(manifest);
+const mt5PermissionTab = mt5Enabled && !!(await chrome.tabs.getCurrent());
 const panelTitle = action?.default_title || document.title;
 document.title = panelTitle;
 document.getElementById("panelTitle").textContent = panelTitle;
@@ -54,7 +75,31 @@ let settings = {};
 let testing = false;
 let telegram = {};
 let telegramBusy = false;
+let mt5Settings = {};
+let mt5ConnectionStatus = {};
+let mt5WatchedSignals = {};
+let mt5Trades = {};
+let mt5SignalOptions = "";
+let mt5Busy = false;
+let mt5Folder;
+let mt5PendingFolder;
+const watchlistPreviewSize = 2;
+const disclosure = await chrome.storage.local.get(["watchlistExpanded", "mt5DetailsExpanded"]).catch(console.warn) || {};
+let watchlistExpanded = disclosure.watchlistExpanded === true;
+let mt5DetailsExpanded = disclosure.mt5DetailsExpanded !== false;
+let watchedSignals = {};
 const ruleInputs = { alertOnOpenTrades, alertOnLeaveZero, alertOnAnyChange, playSound };
+
+watchlistToggle.addEventListener("click", () => {
+  watchlistExpanded = !watchlistExpanded;
+  void chrome.storage.local.set({ watchlistExpanded }).catch(console.warn);
+  renderSignals(watchedSignals);
+});
+
+function renderMt5Details() {
+  mt5DetailsToggle.setAttribute("aria-expanded", String(mt5DetailsExpanded));
+  mt5Details.classList.toggle("hidden", !mt5DetailsExpanded);
+}
 
 searchInput.addEventListener("input", () => {
   window.clearTimeout(searchTimer);
@@ -129,10 +174,51 @@ telegramTestBtn.addEventListener("click", () => telegramAction("TEST_TELEGRAM", 
 telegramCancelBtn.addEventListener("click", () => telegramAction("DISCONNECT_TELEGRAM"));
 telegramDisconnectBtn.addEventListener("click", () => telegramAction("DISCONNECT_TELEGRAM"));
 
+if (mt5Enabled) {
+  renderMt5Details();
+  mt5DetailsToggle.addEventListener("click", () => {
+    mt5DetailsExpanded = !mt5DetailsExpanded;
+    void chrome.storage.local.set({ mt5DetailsExpanded }).catch(console.warn);
+    renderMt5Details();
+  });
+  document.getElementById("mt5Unavailable").classList.toggle("hidden", true);
+  document.getElementById("mt5Connection").classList.toggle("hidden", false);
+  mt5FolderAccess.addEventListener("click", () => connectMt5Folder(false));
+  mt5ChooseFolder.addEventListener("click", () => connectMt5Folder(true));
+  void readMt5FolderSetup().catch(() => ({})).then(({ folder, pendingFolder }) => {
+    mt5Folder = mt5ConnectionStatus.folderCleared ? null : folder ?? null;
+    mt5PendingFolder = pendingFolder;
+    renderMt5Status();
+  });
+  mt5SignalChoices.addEventListener("change", saveMt5);
+  mt5Interval.addEventListener("change", saveMt5);
+  mt5CopyTrades.addEventListener("change", saveMt5);
+  testMt5Btn.addEventListener("click", () => mt5Action("TEST_MT5"));
+}
+
 chrome.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
+  if (changes.watchlistExpanded && watchlistExpanded !== (changes.watchlistExpanded.newValue === true)) {
+    watchlistExpanded = changes.watchlistExpanded.newValue === true;
+    if (!changes.signals) renderSignals(watchedSignals);
+  }
+  if (mt5Enabled && changes.mt5DetailsExpanded) {
+    mt5DetailsExpanded = changes.mt5DetailsExpanded.newValue !== false;
+    renderMt5Details();
+  }
   if (changes.settings) applySettings(changes.settings.newValue || {});
   if (changes.signals) renderSignals(changes.signals.newValue || {});
+  if (mt5Enabled && changes.mt5Connection) applyMt5Settings(changes.mt5Connection.newValue);
+  if (mt5Enabled && changes.mt5Status) {
+    mt5ConnectionStatus = changes.mt5Status.newValue || {};
+    if (mt5ConnectionStatus.folderCleared) mt5Folder = null;
+    if (mt5ConnectionStatus.state !== "ready") {
+      mt5Settings = { ...mt5Settings, copyTrades: false };
+      mt5CopyTrades.checked = false;
+    }
+    renderMt5Status();
+  }
+  if (mt5Enabled && changes.mt5Trades) renderMt5Trades(changes.mt5Trades.newValue);
 });
 
 checkUpdatesBtn.addEventListener("click", checkForUpdates);
@@ -140,6 +226,179 @@ void checkForUpdates();
 void telegramAction("GET_TELEGRAM");
 await send("RESUME_MONITORING");
 await loadState({ includeSettings: true });
+if (mt5PermissionTab && !mt5FolderAccess.disabled && !mt5FolderAccess.classList.contains("hidden")) {
+  mt5FolderAccess.focus();
+}
+
+function applyMt5Settings(next = {}) {
+  mt5Settings = next;
+  mt5CopyTrades.checked = next.copyTrades === true;
+  mt5Interval.value = String(mt5CheckMinutes(next));
+  renderMt5Sources({ syncSelection: true });
+  renderMt5Trades(mt5Trades);
+}
+
+function renderMt5Sources({ syncSelection = false } = {}) {
+  const selected = mt5SignalIds(mt5Settings);
+  const options = Object.values(mt5WatchedSignals).filter(signal => signal.enabled !== false || selected.includes(signal.id))
+    .map(({ id, name, enabled }) => [id, name, enabled === false]);
+  const signature = JSON.stringify(options);
+  const changed = signature !== mt5SignalOptions;
+  if (changed) {
+    mt5SignalOptions = signature;
+    mt5SignalChoices.replaceChildren(...options.map(([id, name, paused]) => {
+      const label = document.createElement("label");
+      label.className = "mt5-source";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = id;
+      label.append(input, paused ? `${name} (paused)` : name);
+      return label;
+    }));
+    mt5NoSignals.classList.toggle("hidden", options.length > 0);
+  }
+  if (changed || syncSelection) {
+    for (const input of mt5SignalChoices.querySelectorAll("input")) input.checked = selected.includes(input.value);
+    renderMt5Status();
+  }
+  return changed;
+}
+
+function renderMt5Status() {
+  const { state, error } = mt5ConnectionStatus;
+  const selected = mt5SignalChoices.querySelectorAll("input:checked");
+  const hasActive = Array.from(selected).some(input => mt5WatchedSignals[input.value]?.enabled !== false);
+  mt5Status.textContent = error || (state !== "ready" ? (mt5Folder || mt5PendingFolder
+    ? "Browser access is required to connect the trade folder." : "Choose the folder linked to your MT5 EA.")
+    : !selected.length ? "Folder connected. Choose the signals to send."
+    : !hasActive ? "Selected signals are paused" : "Trade folder writable. MT5 reads it on its next check.");
+  mt5Status.classList.toggle("error", !!error);
+  mt5FolderLocation.textContent = mt5Folder === undefined ? "" : mt5PendingFolder
+    ? `Folder awaiting connection · ${mt5PendingFolder.folder.name}`
+    : mt5Folder ? `Trade folder · ${mt5Folder.name}` : "No trade folder selected";
+  mt5ChooseFolder.disabled = mt5Busy || mt5Folder === undefined || mt5Settings.copyTrades === true;
+  mt5FolderAccess.textContent = mt5PendingFolder ? "Allow folder access" :
+    state === "permission" ? "Restore folder access" : "Retry connection";
+  mt5FolderAccess.disabled = mt5Busy || mt5Folder === undefined || (!!mt5PendingFolder && mt5Settings.copyTrades === true);
+  mt5FolderAccess.classList.toggle("hidden", (!mt5Folder && !mt5PendingFolder) || (state === "ready" && !mt5PendingFolder));
+  mt5Sources.disabled = mt5Busy;
+  mt5Interval.disabled = mt5Busy;
+  mt5CopyTrades.disabled = mt5Busy || !selected.length || (state !== "ready" && !mt5Settings.copyTrades);
+  testMt5Btn.disabled = mt5Busy || !hasActive || state !== "ready";
+}
+
+function renderMt5Trades(state = {}) {
+  mt5Trades = state;
+  const selected = mt5Settings.copyTrades ? mt5SignalIds(mt5Settings) : [];
+  mt5CopyStatus.replaceChildren(...selected.filter(id => mt5WatchedSignals[id]).map(id => {
+    const signal = mt5WatchedSignals[id];
+    const row = document.createElement("li");
+    row.className = "hint";
+    const note = signal.enabled === false ? "Paused." : state.notes?.[id] || "Waiting for its SignalStart analysis tab.";
+    row.textContent = `${signal.name} · ${note}`;
+    return row;
+  }));
+  const labels = { detected: "Detected", sent: "Queued for MT5", pending: "Broker order pending",
+    filled: "Filled", partial: "Partially filled", partial_closed: "Partial fill · remainder closed",
+    skipped: "Skipped", rejected: "Rejected", review: "Review needed" };
+  const recent = (state?.orders || []).slice(-5).reverse();
+  mt5TradeResults.replaceChildren(...recent.map(order => {
+    const row = document.createElement("li");
+    row.className = "hint";
+    const side = order.side === 1 ? "Buy" : order.side === -1 ? "Sell" : "";
+    const source = order.signalName || mt5WatchedSignals[order.signalId]?.name || `Signal ${order.signalId}`;
+    row.textContent = [source, labels[order.status], [side, order.symbol].filter(Boolean).join(" "),
+      order.filledLots > 0 && `${order.filledLots} lots filled`,
+      order.remainingLots > 0 && `${order.remainingLots} lots ${order.status === "partial_closed" ? "unfilled" : "remaining"}`,
+      order.ticket && `Ticket ${order.ticket}`, order.reason].filter(Boolean).join(" · ");
+    return row;
+  }));
+}
+
+function saveMt5() {
+  const checked = Array.from(mt5SignalChoices.querySelectorAll("input:checked"), input => input.value);
+  const retained = mt5SignalIds(mt5Settings).filter(id => checked.includes(id));
+  const signalIds = [...new Set([...retained, ...checked])];
+  return mt5Action("SET_MT5", { signalIds, checkMinutes: Number(mt5Interval.value),
+    copyTrades: mt5CopyTrades.checked });
+}
+
+async function connectMt5Folder(changeLocation) {
+  if (mt5Busy || mt5Folder === undefined || ((changeLocation || mt5PendingFolder) && mt5Settings.copyTrades)) return;
+  const needsGrant = !changeLocation && (mt5PendingFolder || mt5ConnectionStatus.state === "permission");
+  mt5Busy = true;
+  renderMt5Status();
+  let selection;
+  try {
+    if (needsGrant && !mt5PermissionTab) {
+      // Chromium's persistent-restore prompt needs a regular tab with a permission manager.
+      await chrome.tabs.create({ url: new URL("./popup.html", import.meta.url).href });
+      return;
+    }
+    selection = changeLocation ? undefined : mt5PendingFolder;
+    const writable = { mode: "readwrite" };
+    let folder;
+    if (changeLocation) {
+      if (typeof window.showDirectoryPicker !== "function") {
+        throw new Error(navigator.brave ? "Enable File System Access API in brave://flags, then restart Brave."
+          : "This browser does not provide writable folder access.");
+      }
+      folder = await window.showDirectoryPicker({ ...writable, startIn: mt5Folder ?? "documents" });
+      selection = await rememberMt5Folder(folder);
+      mt5PendingFolder = selection;
+      const access = await folder.queryPermission(writable);
+      if (access === "prompt") {
+        mt5Feedback.textContent = `Click Allow folder access to approve ${folder.name}. Choose Allow on every visit if offered.`;
+        mt5Feedback.classList.toggle("error", false);
+        return;
+      }
+      if (access !== "granted") throw new Error("Folder access was denied. Choose the MT5 trade folder to try again.");
+    } else {
+      folder = selection?.folder ?? mt5Folder;
+      if (!folder) return;
+      if (needsGrant && await folder.requestPermission(writable) !== "granted") {
+        throw new Error("Allow read and write access to the MT5 trade folder. Choose Allow on every visit if offered.");
+      }
+    }
+    const result = await send("CONNECT_MT5", selection ? { selectionId: selection.id } : undefined);
+    if (selection && (result.ok || result.applied)) {
+      mt5Folder = folder;
+      mt5PendingFolder = undefined;
+    }
+    if (!result.ok) throw new Error(result.error || "Could not connect the MT5 trade folder.");
+    mt5Feedback.textContent = "";
+    mt5Feedback.classList.toggle("error", false);
+  } catch (error) {
+    if (selection) {
+      await discardMt5FolderSelection(selection.id).catch(console.warn);
+      mt5PendingFolder = undefined;
+    }
+    if (error.name !== "AbortError") {
+      mt5Feedback.textContent = error.message;
+      mt5Feedback.classList.toggle("error", true);
+    }
+  } finally {
+    mt5Busy = false;
+    renderMt5Status();
+  }
+}
+
+async function mt5Action(type, payload) {
+  if (mt5Busy) return;
+  mt5Busy = true;
+  renderMt5Status();
+  const result = await send(type, payload);
+  if (type === "SET_MT5" && (result.ok || result.applied)) await loadState({ includeSettings: true });
+  if (type === "SET_MT5" && !result.ok && !result.applied) applyMt5Settings(mt5Settings);
+  const interval = result.checkMinutes ?? mt5CheckMinutes(mt5Settings);
+  mt5Feedback.textContent = result.error || (!result.ok ? "No response from the MT5 connection."
+    : type === "TEST_MT5"
+      ? `Test written. Look in MT5 → Toolbox → Experts after its next check (set to ${interval} min).`
+      : "");
+  mt5Feedback.classList.toggle("error", result.ok !== true);
+  mt5Busy = false;
+  renderMt5Status();
+}
 
 function renderTelegram() {
   const connected = telegram.state === "connected";
@@ -216,6 +475,12 @@ async function loadState({ includeSettings = false } = {}) {
   }
   if (includeSettings) applySettings(next.settings || {});
   renderSignals(next.signals || {});
+  if (includeSettings && mt5Enabled) {
+    mt5ConnectionStatus = next.mt5Status || {};
+    if (mt5ConnectionStatus.folderCleared) mt5Folder = null;
+    mt5Trades = next.mt5Trades || {};
+    applyMt5Settings(next.mt5Connection);
+  }
 }
 
 function applySettings(next, { all = false } = {}) {
@@ -341,14 +606,22 @@ async function trackCurrentPage() {
 }
 
 function renderSignals(signals) {
+  watchedSignals = signals;
   const list = Object.values(signals);
+  if (mt5Enabled) {
+    mt5WatchedSignals = signals;
+    if (renderMt5Sources()) renderMt5Trades(mt5Trades);
+  }
   const active = list.filter(signal => signal.enabled !== false).length;
   const focused = document.activeElement;
   watchCount.textContent = list.length ? `${active} active` : "";
   emptyState.classList.toggle("hidden", list.length > 0);
+  watchlistToggle.classList.toggle("hidden", list.length <= watchlistPreviewSize);
+  watchlistToggle.textContent = watchlistExpanded ? "Show less" : `Show more (${Math.max(0, list.length - watchlistPreviewSize)})`;
+  watchlistToggle.setAttribute("aria-expanded", String(watchlistExpanded));
   signalList.innerHTML = "";
 
-  for (const signal of list) {
+  for (const signal of watchlistExpanded ? list : list.slice(0, watchlistPreviewSize)) {
     const item = document.createElement("li");
     item.className = "signal";
     const tone = plTone(signal.floatingValue);

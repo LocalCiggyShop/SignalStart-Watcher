@@ -1,5 +1,10 @@
 #ifndef SIGNALSTART_AUTO_TRADE_RULES
 #define SIGNALSTART_AUTO_TRADE_RULES
+bool CopyVolumeComplete(const double filled,const double requested)
+{
+   return filled>0 && requested>0 && filled+0.00000001>=requested;
+}
+
 bool SourceVolumeValid(const double lots,const double minimum,const double maximum,const double step)
 {
    return lots>0 && step>0 && lots>=minimum && lots<=maximum && MathAbs(lots/step-MathRound(lots/step))<0.000001;
@@ -10,5 +15,31 @@ bool SourceStopsValid(const int side,const double bid,const double ask,const dou
    // Zero explicitly means the provider has no stop/target. Hidden fields never reach this function.
    if(side>0) return (sl==0 || (sl<bid && bid-sl>=distance)) && (tp==0 || (tp>bid && tp-bid>=distance));
    return (sl==0 || (sl>ask && sl-ask>=distance)) && (tp==0 || (tp<ask && ask-tp>=distance));
+}
+
+bool EstimateOrderFresh(const long enabled_at,const long opened_at,const long confirmed_at,
+                        const long last_source_at,const long now)
+{
+   return enabled_at>0 && opened_at>=enabled_at && confirmed_at>=opened_at &&
+      last_source_at>=confirmed_at && last_source_at<=now && now-confirmed_at<30000;
+}
+
+double StopPriceFromPoints(const double entry,const double offset,const double tick_size)
+{
+   if(tick_size<=0 || !MathIsValidNumber(entry) || !MathIsValidNumber(offset) || !MathIsValidNumber(tick_size)) return 0;
+   const double ticks=(entry+offset)/tick_size;
+   return tick_size*(offset>0 ? MathCeil(ticks-0.00000001) : MathFloor(ticks+0.00000001));
+}
+
+double MidpointTakeProfit(const int side,const double bid,const double ask,const double basket_pl,
+                          const double tick_size,const double profit_per_tick)
+{
+   if((side!=1 && side!=-1) || bid<=0 || ask<bid || basket_pl>=0 || tick_size<=0 || profit_per_tick<=0 ||
+      !MathIsValidNumber(basket_pl) || !MathIsValidNumber(profit_per_tick)) return 0;
+   const double exit_quote=side>0 ? bid : ask;
+   const double target_ticks=exit_quote/tick_size + side*(-basket_pl/2)/profit_per_tick;
+   const double tp=tick_size*(side>0 ? MathCeil(target_ticks-0.00000001) : MathFloor(target_ticks+0.00000001));
+   if(!MathIsValidNumber(tp) || tp<=0 || (side>0 ? tp<=ask : tp>=bid)) return 0;
+   return tp;
 }
 #endif

@@ -1,6 +1,7 @@
 // Loaded in Chrome's isolated content-script world, and shared with the background validator.
 globalThis.SignalStartTradeReader = (() => {
   const text = value => String(value ?? "").replace(/\s+/g, " ").trim();
+  const validSymbol = value => typeof value === "string" && value !== "0" && /^[A-Za-z0-9][A-Za-z0-9._#& +-]{0,39}$/.test(value);
   const number = value => {
     const raw = text(value);
     if (!/^(?:\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/.test(raw)) return null;
@@ -14,7 +15,7 @@ globalThis.SignalStartTradeReader = (() => {
     if (count !== 1) return unavailable("Open-trade count is unavailable.");
     if (details?.status !== "ready") return unavailable(text(details?.reason || "Waiting for visible open-trade details.").slice(0, 180));
     const symbol = text(details.symbol);
-    if (!/^[A-Za-z0-9][A-Za-z0-9._#& -]{0,39}$/.test(symbol)) return unavailable("The open-trade symbol is unavailable.");
+    if (!validSymbol(symbol) || symbol.includes("+")) return unavailable("The open-trade symbol is unavailable.");
     if (!Number.isFinite(details.lots) || details.lots <= 0) return unavailable("The open-trade lot size is unavailable.");
     if (![details.sl, details.tp].every(value => Number.isFinite(value) && value >= 0))
       return unavailable("SL/TP are hidden or unavailable; they cannot be assumed absent.");
@@ -63,36 +64,114 @@ globalThis.SignalStartTradeReader = (() => {
     return Number.isSafeInteger(count) ? count : null;
   }
 
-  function openTradeKeysFromRows(headers, rows, count) {
+  function validateOpenTradeSymbols(symbols, count) {
     if (count === 0) return [];
-    if (!Number.isSafeInteger(count) || count <= 0) return null;
+    if (!Array.isArray(symbols) || symbols.length > Math.min(count, 1000) || !symbols.every(validSymbol)) return null;
+    return [...new Set(symbols.map(symbol => symbol.toUpperCase()))].sort();
+  }
+
+  function latestClosedTradeFromRows(headers, rows) {
+    const columns = headers.map(header => text(header).toLowerCase().replace(/[^a-z0-9]/g, ""));
+    const symbolColumn = columns.indexOf("symbol");
+    const closeColumn = columns.findIndex(column => ["closedate", "closetime", "closedateandtime"].includes(column));
+    const actionColumn = columns.findIndex(column => column === "action" || column === "type");
+    if (symbolColumn < 0 || closeColumn < 0 || actionColumn < 0) return null;
+
+    let latest = null;
+    for (const row of rows) {
+      const symbol = text(row[symbolColumn]).toUpperCase();
+      if (!validSymbol(symbol) || symbol === "SUMMARY" || !/^(buy|sell)$/i.test(text(row[actionColumn]))) continue;
+      // SignalStart reports close dates in the broker's timezone. Compare the displayed timestamps directly.
+      const date = text(row[closeColumn]).match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})$/);
+      if (!date) continue;
+      const [, day, month, year, hour, minute, second] = date.map(Number);
+      if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) continue;
+      const closedAt = Date.UTC(year, month - 1, day, hour, minute, second);
+      if (new Date(closedAt).getUTCDate() === day && (!latest || closedAt > latest.closedAt))
+        latest = { symbol, closedAt };
+    }
+    return latest;
+  }
+
+  function openTradeDetailsFromRows(headers, rows, count) {
+    if (count === 0) return { openTradeKeys: [], openTradeSymbols: [] };
+    const trades = rows.filter(cells => cells.length > 1);
+    if (!Number.isSafeInteger(count) || count <= 0 || trades.length !== count || count > 1000)
+      return { openTradeKeys: null, openTradeSymbols: null };
     const columns = headers.map(header => text(header).toLowerCase().replace(/[^a-z0-9]/g, ""));
     const date = columns.findIndex(header => header === "opendate" || header === "opentime");
     const symbol = columns.indexOf("symbol");
-    if (date < 0 || symbol < 0) return null;
 
     const keys = [];
-    for (const cells of rows) {
-      if (cells.length <= 1) continue;
+    const symbols = [];
+    for (const cells of trades) {
       const openedAt = text(cells[date]);
       const instrument = text(cells[symbol]).toUpperCase();
-      if (!openedAt || !instrument) return null;
-      keys.push(JSON.stringify([openedAt, instrument]));
+      if (validSymbol(instrument)) symbols.push(instrument);
+      if (openedAt && instrument) keys.push(JSON.stringify([openedAt, instrument]));
     }
-    return validateOpenTradeKeys(keys, count);
+    return { openTradeKeys: validateOpenTradeKeys(keys, count), openTradeSymbols: validateOpenTradeSymbols(symbols, count) };
   }
 
-  function readOpenTradeKeys(doc, count) {
-    if (count === 0) return [];
-    if (!Number.isSafeInteger(count) || count <= 0) return null;
+  function readOpenTradeDetails(doc, count) {
+    if (!Number.isSafeInteger(count) || count <= 0) return openTradeDetailsFromRows([], [], count);
     const table = doc.getElementById("openTradesListData")?.querySelector("#openTradesTable");
-    if (!table) return null;
+    if (!table) return { openTradeKeys: null, openTradeSymbols: null };
     const headers = [...table.querySelectorAll("thead th")].map(cell => cell.textContent);
     const rows = [...table.querySelectorAll("tbody tr")].map(
       row => [...row.querySelectorAll("td")].map(cell => cell.textContent)
     );
-    return openTradeKeysFromRows(headers, rows, count);
+    return openTradeDetailsFromRows(headers, rows, count);
   }
 
-  return Object.freeze({ read, validate, openTradeCount, readOpenTradeKeys, openTradeKeysFromRows, validateOpenTradeKeys });
+  function readCopyRows(doc, count) {
+    if (!Number.isSafeInteger(count) || count < 0 || count > 100) return null;
+    const table = doc.getElementById("openTradesListData")?.querySelector("#openTradesTable");
+    if (!table) return count === 0 ? [] : null;
+    const headers = [...table.querySelectorAll("thead th")].map(
+      cell => text(cell.textContent).toLowerCase().replace(/[^a-z0-9]/g, "")
+    );
+    const rows = [...table.querySelectorAll("tbody tr")].filter(row => row.querySelectorAll("td").length > 1);
+    if (rows.length !== count) return null;
+    return rows.map(row => {
+      const cells = [...row.querySelectorAll("td")];
+      function cell(...names) {
+        const element = cells[headers.findIndex(header => names.includes(header))];
+        return element && !element.querySelector(".fa-lock, .glyphicon-lock, [data-content*='subscription']")
+          ? text(element.textContent) : null;
+      }
+      const symbol = cell("symbol"), opened = cell("opendate", "opentime");
+      const ticket = cell("ticket", "tradeid", "positionid") || row.getAttribute?.("data-trade-id");
+      const side = /^buy$/i.test(cell("action", "type") || "") ? 1
+        : /^sell$/i.test(cell("action", "type") || "") ? -1 : 0;
+      const openPrice = number(cell("openprice"));
+      const group = opened && symbol ? JSON.stringify([opened, symbol.toUpperCase()]) : "";
+      const precise = Boolean(group && side && openPrice > 0);
+      const stop = value => value != null && /^(?:-|—|–|none)$/i.test(value) ? 0 : number(value);
+      return {
+        ticket: /^[A-Za-z0-9_-]{1,64}$/.test(ticket || "") ? ticket : "",
+        group, precise, fallback: precise ? JSON.stringify([group, side, openPrice]) : group,
+        symbol, side, lots: number(cell("lots", "volumelots")),
+        sl: stop(cell("sl", "stoploss")), tp: stop(cell("tp", "takeprofit"))
+      };
+    });
+  }
+
+  function sourceSample(caption, now, previous) {
+    const timestamp = caption?.querySelector("time[datetime]")?.getAttribute("datetime");
+    if (timestamp && /(?:Z|[+-]\d{2}:\d{2})$/i.test(timestamp)) {
+      const at = Date.parse(timestamp);
+      return Number.isFinite(at) && at <= now ? { at, age: null } : null;
+    }
+    const ageText = text(caption?.textContent);
+    const seconds = ageText.match(/^(\d{1,2})\s+seconds?\s+ago$/i);
+    if (!seconds && !/^(?:just now|a second ago)$/i.test(ageText)) return null;
+    const age = seconds ? Number(seconds[1]) + 1 : 2;
+    // A frozen age label or an age counter ticking upwards is not a provider update.
+    const at = previous?.age != null && age >= previous.age ? previous.at : now - age * 1000;
+    return { at, age };
+  }
+
+  return Object.freeze({ read, validate, validSymbol, openTradeCount, readOpenTradeDetails, openTradeDetailsFromRows,
+    validateOpenTradeKeys, validateOpenTradeSymbols, latestClosedTradeFromRows, readCopyRows, sourceSample });
 })();

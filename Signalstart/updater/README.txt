@@ -18,5 +18,8 @@ To publish an update:
    Signalstart.zip for the repository's download button and
    signalstart-browser-update.json for automatic updates. Keep these two
    asset filenames unchanged.
+5. Attach the compatible MT5 EA as a separate SignalStart-MT5-v<version>.zip
+   containing SignalStartBridge.ex5 and the MT5 setup guide. List the browser
+   and EA versions in the release notes.
 
 The required first-time browser permissions are described in INSTALL.txt.
