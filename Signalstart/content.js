@@ -180,9 +180,10 @@
   }
 
   function syncLiveWatchers() {
-    if (watching) startLiveWatchers();
-    else stopLiveWatchers();
-    syncCopyWatcher();
+    if (watching) {
+      startLiveWatchers();
+      syncCopyWatcher();
+    } else stopLiveWatchers();
   }
 
   function isCopySelected(connection) {
@@ -191,13 +192,21 @@
 
   function syncCopyWatcher() {
     if (!watching || !copySelected) {
-      if (copyTimer) window.clearInterval(copyTimer);
-      copyTimer = 0;
+      stopCopyWatcher();
     } else if (!copyTimer) {
       copyRowsDirty = true;
       copyTimer = window.setInterval(reportCopyRows, 5000);
       readAndReport();
     }
+  }
+
+  function stopCopyWatcher() {
+    if (copyTimer) window.clearInterval(copyTimer);
+    copyTimer = 0;
+    copyRowsDirty = true;
+    copyReport = undefined;
+    copyTable = undefined;
+    lastCopyReportAt = 0;
   }
 
   function reportCopyRows() {
@@ -259,11 +268,9 @@
     lastFloatingReport = null;
     lastTradeReport = null;
     lastDirectionReport = undefined;
-    if (copyTimer) window.clearInterval(copyTimer);
-    copyTimer = 0;
-    copyRowsDirty = true;
-    copyReport = undefined;
-    lastCopyReportAt = 0;
+    floatingNode = null;
+    tradesNode = null;
+    stopCopyWatcher();
   }
 
   function reportDirectionStats(stats) {

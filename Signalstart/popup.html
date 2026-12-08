@@ -144,8 +144,8 @@
         </div>
         <div class="advanced-fields">
           <p id="mt5FolderLocation" class="hint"></p>
-          <button id="mt5FolderAccess" type="button" class="hidden" aria-describedby="mt5FolderLocation" disabled>Allow folder access</button>
-          <button id="mt5ChooseFolder" type="button" class="secondary" aria-describedby="mt5FolderLocation" disabled>Choose MT5 trade folder</button>
+          <button id="mt5FolderAccess" type="button" class="hidden" aria-describedby="mt5FolderLocation mt5Feedback" disabled>Allow folder access</button>
+          <button id="mt5ChooseFolder" type="button" class="secondary" aria-describedby="mt5FolderLocation mt5Feedback" disabled>Choose MT5 trade folder</button>
           <fieldset id="mt5Sources" disabled>
             <legend>Signals to send to MT5</legend>
             <div id="mt5SignalChoices"></div>
@@ -160,20 +160,18 @@
             <input id="mt5CopyTrades" type="checkbox" role="switch" disabled />
           </label>
         </div>
-        <button id="mt5DetailsToggle" type="button" class="secondary disclosure" aria-controls="mt5Details" aria-expanded="true">
-          <span id="mt5Status" role="status">MT5 status</span>
-        </button>
-        <div id="mt5Details">
-          <p id="mt5Feedback" class="hint" role="status"></p>
-          <ul id="mt5CopyStatus" class="signals" aria-label="Signal copying status" aria-live="polite"></ul>
-          <ul id="mt5TradeResults" class="signals" aria-label="Recent MT5 trade results"></ul>
-        </div>
+        <p id="mt5Status" class="hint" role="status"></p>
+        <button id="mt5RestoreFolderAccess" type="button" class="mt5-restore-access hidden" aria-describedby="mt5Status mt5Feedback" disabled>Restore folder access</button>
+        <ul id="mt5CopyStatus" class="signals" aria-label="Signal copying status" aria-live="polite"></ul>
+        <ul id="mt5TradeResults" class="signals" aria-label="Recent MT5 trade results"></ul>
+        <p id="mt5Feedback" class="hint" role="status"></p>
       </section>
     </main>
 
     <footer>
       <button id="checkUpdatesBtn" type="button" class="secondary" aria-describedby="updateStatus">Check for updates</button>
       <span class="version-actions">
+        <a id="mt5DownloadLink" class="hidden" target="_blank" rel="noopener">MT5 download</a>
         <a href="updates.html" target="_blank" rel="noopener">Updates</a>
         <span id="versionLabel"></span>
       </span>

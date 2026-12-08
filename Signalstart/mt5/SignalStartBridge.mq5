@@ -1,5 +1,5 @@
 #property strict
-#property version "1.00"
+#property version "1.01"
 #property description "Local SignalStart panel, mirrored alerts and individual trade copying."
 #include <Trade/Trade.mqh>
 #include "AutoTradeRules.mqh"
@@ -925,8 +925,12 @@ void CheckBridge(const bool scheduled)
          if(!old && notifications && alerts[i].at>=initialized_at && age>=-5000 && age<(long)active_check_seconds*1000+15000)
             Notify(alerts[i].title+" | "+alerts[i].message);
       }
-      ArrayResize(queued_orders,ArraySize(orders));
-      for(int i=0;i<ArraySize(orders);i++) queued_orders[i]=orders[i];
+      if(!ArraySwap(queued_orders,orders))
+      {
+         ArrayResize(queued_orders,ArraySize(orders));
+         for(int i=0;i<ArraySize(orders);i++) queued_orders[i]=orders[i];
+      }
+      ArrayFree(orders);
       if(!notifications) { ArrayResize(push_messages,0); ArrayResize(push_created,0); ArrayResize(push_failures,0); }
    }
    panel_signals_available=receiver_ready && ReadPanelSignals();

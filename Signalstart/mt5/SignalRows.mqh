@@ -63,8 +63,11 @@ bool ReadPanelSignals()
    const bool complete=FileReadString(file)==end && FileIsEnding(file);
    FileClose(file);
    if(!complete) return false;
-   ArrayResize(panel_signals,(int)count);
-   for(int i=0;i<count;i++) panel_signals[i]=rows[i];
+   if(!ArraySwap(panel_signals,rows))
+   {
+      ArrayResize(panel_signals,(int)count);
+      for(int i=0;i<count;i++) panel_signals[i]=rows[i];
+   }
    panel_signals_revision=revision;
    panel_signals_written_at=written_at;
    return true;

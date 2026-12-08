@@ -9,6 +9,8 @@ const orderId = /^[a-f0-9]{28}$/;
 const uuid = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const claimPattern = new RegExp(`^writer-${uuid}\\.claim$`, "i");
 const resultsLimit = 256_000;
+const receiverAttemptsOnConnect = 6;
+const receiverRetryMs = 1000;
 const temporaryFileErrors = new Set(["NotAllowedError", "NotReadableError", "NoModificationAllowedError",
   "AbortError", "InvalidStateError", "UnknownError"]);
 
@@ -110,16 +112,19 @@ async function commitMt5Folder(selection) {
   if (!saved) throw new Error("The folder selection changed. Choose the intended folder again.");
 }
 
-async function verifyMt5Folder(folder) {
-  if (await folder.queryPermission(permission) !== "granted") {
-    throw new DOMException("Restore access to the MT5 trade folder.", "NotAllowedError");
-  }
-  return readReceiver(folder).catch(error => {
-    if (error.name === "NotFoundError") {
-      throw new Error(`MT5 has not written receiver.tsv in ${folder.name}. Link the folder to MT5 and attach the EA.`);
+async function verifyMt5Folder(folder, attempts = 1) {
+  for (let remaining = attempts; remaining > 0; remaining--) {
+    if (await folder.queryPermission(permission) !== "granted") {
+      throw new DOMException("Restore access to the MT5 trade folder.", "NotAllowedError");
     }
-    throw error;
-  });
+    try {
+      return await readReceiver(folder);
+    } catch (error) {
+      if (error.name !== "NotFoundError") throw error;
+      if (remaining > 1) await new Promise(resolve => setTimeout(resolve, receiverRetryMs));
+    }
+  }
+  throw new Error(`MT5 has not written receiver.tsv in ${folder.name}. Attach the EA, press Refresh in MT5, and check that you chose its linked folder.`);
 }
 
 function installationId() {
@@ -311,7 +316,9 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
       try {
         const { pendingFolder } = await readMt5FolderSetup();
         if (pendingFolder?.id !== id) throw new Error("Choose the intended MT5 trade folder again.");
-        const receiver = await verifyMt5Folder(pendingFolder.folder);
+        const receiver = await verifyMt5Folder(pendingFolder.folder, receiverAttemptsOnConnect);
+        const { pendingFolder: current } = await readMt5FolderSetup();
+        if (current?.id !== id) throw new Error("The folder selection changed. Choose the intended folder again.");
         const selection = { ...pendingFolder, ...receiver, writer: await installationId() };
         await readResults(selection);
         await verifySnapshot(await fileIfPresent(selection.folder, "snapshot.tsv"), selection.account, selection.server);

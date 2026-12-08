@@ -89,7 +89,10 @@ export function compareVersions(first, second) {
 
 function bytesFromBase64(value) {
   if (typeof value !== "string") throw new Error("Invalid signed update data.");
-  return Uint8Array.from(atob(value), character => character.charCodeAt(0));
+  const decoded = atob(value);
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index++) bytes[index] = decoded.charCodeAt(index);
+  return bytes;
 }
 
 async function verifyRelease(wrapped) {

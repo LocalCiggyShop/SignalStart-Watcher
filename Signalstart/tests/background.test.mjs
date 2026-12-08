@@ -1088,6 +1088,57 @@ test("disarm distinguishes file failure and recovery requires explicit rearming"
   assert.equal((await send("GET_STATE")).mt5Connection.copyTrades, false);
 });
 
+test("an explicit MT5 connection waits briefly for the EA’s receiver file", async context => {
+  const { folder } = await startMt5Regression("wait-for-receiver");
+  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: false }), { ok: true });
+  const candidate = sharedMt5Folder("Starting terminal", false);
+  const receiver = candidate.readFile("receiver.tsv");
+  await candidate.folder.removeEntry("receiver.tsv");
+  mt5FolderStore.set("pendingFolder", { id: "waiting", folder: candidate.folder });
+
+  const retries = [];
+  const setTimer = globalThis.setTimeout;
+  context.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms !== 1000) return setTimer(fn, ms, ...args);
+    retries.push(() => fn(...args));
+  });
+
+  const connecting = send("CONNECT_MT5", { selectionId: "waiting" });
+  await waitFor(() => retries.length === 1);
+  assert.equal(mt5FolderStore.get("folder").folder, folder.folder);
+  assert.equal(candidate.writes(), 0);
+  candidate.setFile("receiver.tsv", receiver);
+  retries.shift()();
+  assert.deepEqual(await connecting, { ok: true });
+  assert.equal(mt5FolderStore.get("folder").folder, candidate.folder);
+
+  const missing = sharedMt5Folder("Missing receiver", false);
+  await missing.folder.removeEntry("receiver.tsv");
+  mt5FolderStore.set("pendingFolder", { id: "timeout", folder: missing.folder });
+  const timingOut = send("CONNECT_MT5", { selectionId: "timeout" });
+  for (let retry = 0; retry < 5; retry++) {
+    await waitFor(() => retries.length === 1);
+    retries.shift()();
+  }
+  assert.match((await timingOut).error, /receiver\.tsv.*press Refresh/);
+  assert.equal(retries.length, 0);
+  assert.equal(mt5FolderStore.has("pendingFolder"), false);
+  assert.equal(mt5FolderStore.get("folder").folder, candidate.folder);
+  assert.equal(missing.writes(), 0);
+
+  mt5FolderStore.set("pendingFolder", { id: "superseded", folder: missing.folder });
+  const superseded = send("CONNECT_MT5", { selectionId: "superseded" });
+  await waitFor(() => retries.length === 1);
+  mt5FolderStore.set("pendingFolder", { id: "newer", folder: folder.folder });
+  missing.setFile("receiver.tsv", receiver);
+  retries.shift()();
+  assert.match((await superseded).error, /folder selection changed/);
+  assert.equal(mt5FolderStore.get("pendingFolder").id, "newer");
+  assert.equal(mt5FolderStore.get("folder").folder, candidate.folder);
+  assert.equal(missing.writes(), 0);
+  mt5FolderStore.delete("pendingFolder");
+});
+
 test("folder activation survives interrupted writes, competing writers and status failures", async context => {
   const { folder } = await startMt5Regression("activation");
   await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: false });

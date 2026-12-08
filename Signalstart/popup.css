@@ -268,6 +268,33 @@ button.disclosure[aria-expanded="false"]::after { content: "▸"; }
 #mt5SignalChoices { display: grid; max-height: 134px; overflow-y: auto; }
 .mt5-source { display: flex; align-items: center; gap: 7px; min-height: 29px; overflow-wrap: anywhere; }
 .mt5-source input { flex: none; margin: 0; }
+.mt5-source-status { flex: 0 0 20px; margin-left: auto; text-align: center; font-weight: 700; }
+.mt5-source-status.ready { color: var(--accent-strong); }
+button.mt5-restore-access {
+  min-height: 26px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-strong);
+  text-decoration: underline;
+}
+button.mt5-restore-access:not(:disabled):hover { background: transparent; color: var(--accent); }
+#mt5Status.connecting::before {
+  content: "";
+  display: inline-block;
+  width: .85em;
+  height: .85em;
+  margin-right: .55em;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent-strong);
+  border-radius: 50%;
+  vertical-align: -.05em;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #mt5Status.connecting::before { animation: mt5-spinner .8s linear infinite; }
+  @keyframes mt5-spinner { to { transform: rotate(360deg); } }
+}
 
 footer {
   padding: 8px 13px;
