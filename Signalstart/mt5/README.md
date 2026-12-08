@@ -5,27 +5,29 @@ The SignalStart extension can copy new trades from multiple watched signals thro
 ## Connect the shared folder
 
 1. In MT5, choose **File → Open Data Folder**. Copy [SignalStartBridge.ex5](SignalStartBridge.ex5) into **MQL5 → Experts**. Keep the EA detached while setting up the folder.
-2. Each Windows PC and MT5 terminal needs its own folder link. **Documents → SignalStart MT5** is a suggested location. In Windows PowerShell, paste the receiving terminal’s **MQL5\Files** path in place of the placeholder below. The commands create a new folder and link it only when both paths are unused.
+2. Each Windows PC and MT5 terminal needs its own folder link. Create an empty **SignalStart MT5 Cache** folder in **Documents**. Open it in File Explorer and copy its full path from the address bar. In the receiving terminal’s **MQL5 → Files** folder, type `cmd` into the Explorer address bar and press Enter. Paste the command below with the cache path from this PC between the quotes. Keep the name `SignalStartBridge` as written.
 
-   ```powershell
-   $mt5Files = 'C:\paste\the\terminal\data\path\MQL5\Files'
-   $tradeFolder = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'SignalStart MT5'
-   $link = Join-Path $mt5Files 'SignalStartBridge'
-   $existingLink = Get-ChildItem -LiteralPath $mt5Files -Force -ErrorAction Stop | Where-Object Name -eq 'SignalStartBridge'
-   if ($existingLink -or (Test-Path -LiteralPath $tradeFolder)) {
-     throw 'A folder or link already exists. Inspect the existing setup before choosing a location.'
-   }
-   New-Item -ItemType Directory -Path $tradeFolder -ErrorAction Stop
-   New-Item -ItemType Junction -Path $link -Target $tradeFolder -ErrorAction Stop
+   ```cmd
+   mklink /J SignalStartBridge "C:\Your\Actual\Path\SignalStart MT5 Cache"
    ```
 
-   If the existing junction already points to a trade folder for this terminal, select that folder in the browser. Keep the execution receipts under the MT5 **Common\Files** directory to retain the order history and prevent duplicate submissions.
+   If `SignalStartBridge` already exists as a working junction for this terminal, choose its target folder in the browser. If it is an ordinary folder from a new setup and is empty or contains only `receiver.tsv`, detach the EA, rename the folder to an unused name such as `SignalStartBridge-backup`, and run the command again. For a folder already in use for trade copying, see [Upgrade or transfer a folder](#upgrade-or-transfer-a-folder). Keep the execution receipts under the MT5 **Common\Files** directory to retain the order history and prevent duplicate submissions.
 
 3. Refresh the MT5 Navigator and attach the updated EA to a chart. The EA creates **receiver.tsv** in the trade folder. Keep one EA attached to the receiving account for this folder.
 4. Reload the unpacked extension and your SignalStart analysis tabs. Under **MT5 connection**, click **Choose MT5 trade folder** and browse to or paste the linked folder path in the picker. Approve read and write access. If write approval is pending, use **Allow folder access**. A folder is connected only after the extension verifies `receiver.tsv` and writes a valid snapshot. If the default fails, select a folder again. If the picker is unavailable in Brave, enable **File System Access API** at `brave://flags/#file-system-access-api` and restart the browser.
 5. Select your signals and set **Receiver check (minutes)**. **Trade folder writable** confirms the extension can write to the folder. Check the EA panel after its scheduled read or press **Refresh** on the chart. If browser permission expires, click **Restore folder access** to open a regular tab. In that tab, click **Restore folder access** again and choose **Allow on every visit** when the browser offers it. The grant applies to this extension installation in this browser profile. [Browser persistent permissions](https://developer.chrome.com/blog/persistent-permissions-for-the-file-system-access-api)
 
 Existing signal selections carry forward. Legacy seconds are rounded up to whole minutes and trade copying requires rearming after upgrading. [MQL5 file access and Windows junctions](https://www.mql5.com/en/book/common/files) · [Browser folder access](https://developer.chrome.com/docs/capabilities/web-apis/file-system-access)
+
+### Optional PowerShell helper
+
+[Setup-MT5-Folder.ps1](Setup-MT5-Folder.ps1) can perform step 2. Leave MT5 open and detach the EA while connecting the folder. Open Windows PowerShell in the folder containing the script and run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\Setup-MT5-Folder.ps1
+```
+
+Add `-WhatIf` to preview folder creation. The script reports an existing working junction and stops if another item occupies the link path. It leaves existing files and folders in place. Use the path it prints when you choose the trade folder in step 4.
 
 ## Upgrade or transfer a folder
 

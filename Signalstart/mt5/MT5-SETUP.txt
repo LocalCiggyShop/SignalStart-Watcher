@@ -1,0 +1,32 @@
+SignalStart MT5 setup on Windows
+
+1. In MT5, choose File > Open Data Folder and open MQL5 > Experts.
+   For a fresh install, copy SignalStartBridge.ex5 there. For upgrades,
+   see README.md. Keep the EA off the chart during setup.
+
+2. In Documents, create an empty folder called SignalStart MT5 Cache.
+   Open it in File Explorer and copy its full path from the address bar.
+
+3. Go back to the MT5 data folder and open MQL5 > Files. If Files is
+   missing, create it inside MQL5. In the File Explorer address bar,
+   type cmd and press Enter.
+
+4. Run the command below. Replace the path inside the quotes with the
+   cache folder path from step 2. Keep SignalStartBridge as written.
+
+   mklink /J SignalStartBridge "C:\Your\Path\SignalStart MT5 Cache"
+
+5. When Command Prompt says Junction created, refresh Expert Advisors
+   in the MT5 Navigator and attach SignalStartBridge to a chart. Click
+   Refresh on the EA panel and check for receiver.tsv in the cache folder.
+
+6. Open the SignalStart browser extension. Under MT5 connection, click
+   Choose MT5 trade folder, select your cache folder and allow access.
+
+If SignalStartBridge already exists in MQL5 > Files
+
+If it is a regular folder from this new setup and is empty or contains
+only receiver.tsv, detach the EA, rename the folder to an unused name
+such as SignalStartBridge-backup, then run step 4 again. This keeps the
+original folder. For an existing folder link or a setup already used
+for trade copying, see README.md before moving anything.
