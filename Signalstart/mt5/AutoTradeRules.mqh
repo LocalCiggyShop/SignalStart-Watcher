@@ -1,5 +1,44 @@
 #ifndef SIGNALSTART_AUTO_TRADE_RULES
 #define SIGNALSTART_AUTO_TRADE_RULES
+const int MAX_ESTIMATE_UPDATE_SECONDS=30;
+const int MAX_ESTIMATE_FOLLOW_UP_SECONDS=3600;
+const int SOURCE_REFRESH_GRACE_SECONDS=30;
+const int SCHEDULE_CHECK_SECONDS=5;
+
+long ReceiverDelayMs(const long now,const long next_poll_at,const int fallback_seconds)
+{
+   const long deadline=next_poll_at+(long)SOURCE_REFRESH_GRACE_SECONDS*1000;
+   if(next_poll_at>0 && deadline>now) return deadline-now;
+   return (long)fallback_seconds*1000;
+}
+
+
+bool EstimateUpdateSecondsValid(const int seconds)
+{
+   return seconds>=1 && seconds<=MAX_ESTIMATE_UPDATE_SECONDS;
+}
+
+bool EstimateFollowUpSecondsValid(const int seconds)
+{
+   return seconds>=1 && seconds<=MAX_ESTIMATE_FOLLOW_UP_SECONDS;
+}
+
+int BridgeTimerDelaySeconds(const long now,const long receiver_due,const long estimate_due)
+{
+   const long next=estimate_due>0 && estimate_due<receiver_due ? estimate_due : receiver_due;
+   return next>now ? (int)((next-now+999)/1000) : 1;
+}
+
+int EffectiveTradeIndex(const int default_index,const int signal_index)
+{
+   return signal_index<0 ? default_index : signal_index;
+}
+
+bool TradeIndexAllows(const long source_index,const int threshold)
+{
+   return threshold==0 || source_index>=threshold;
+}
+
 bool CopyVolumeComplete(const double filled,const double requested)
 {
    return filled>0 && requested>0 && filled+0.00000001>=requested;
@@ -29,6 +68,11 @@ double StopPriceFromPoints(const double entry,const double offset,const double t
    if(tick_size<=0 || !MathIsValidNumber(entry) || !MathIsValidNumber(offset) || !MathIsValidNumber(tick_size)) return 0;
    const double ticks=(entry+offset)/tick_size;
    return tick_size*(offset>0 ? MathCeil(ticks-0.00000001) : MathFloor(ticks+0.00000001));
+}
+
+double EstimatedStopPrice(const int side,const double entry,const int points,const double point,const double tick_size)
+{
+   return points==0 ? 0 : StopPriceFromPoints(entry,-side*points*point,tick_size);
 }
 
 double MidpointTakeProfit(const int side,const double bid,const double ask,const double basket_pl,

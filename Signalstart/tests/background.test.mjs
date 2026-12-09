@@ -115,7 +115,7 @@ globalThis.chrome = {
     async create(name, options) {
       if (name !== "signalstart-poll") { auxiliaryAlarms.set(name, options); return; }
       alarmCreates += 1;
-      alarm = { name, ...options };
+      alarm = { name, ...options, scheduledTime: options.when ?? Date.now() + options.periodInMinutes * 60_000 };
     },
     async clear(name) {
       if (name === "signalstart-poll") alarm = null;
@@ -739,20 +739,20 @@ function sharedMt5Folder(name = "SignalStart Test", connect = true) {
   };
 }
 
-test("public MT5 connects a shared folder and stores a minute interval while forwarding alerts", async () => {
+test("public MT5 uses the background interval for the shared folder and forwards alerts", async () => {
   const folder = sharedMt5Folder();
   chrome.runtime.getManifest = () => ({ name: "SignalStart Floating PL Watcher" });
+  data.settings.pollMinutes = 5;
   delete data.mt5Connection;
   data.signals["123"] = { ...signal, openTrades: 0 };
   await import("../background.js?mt5-shared");
   assert.equal(listeners.message({ type: "SET_MT5" }, { url: signal.url }, () => {}), false);
-  assert.match((await send("SET_MT5", { signalIds: ["123", "456"], checkMinutes: 5 })).error, /active watched signal/);
-  assert.match((await send("SET_MT5", { signalIds: ["123"], checkMinutes: 61 })).error, /minutes/);
-  assert.match((await send("SET_MT5", { signalIds: ["123"], checkMinutes: 1, copyTrades: true })).error, /Connect/);
+  assert.match((await send("SET_MT5", { signalIds: ["123", "456"] })).error, /active watched signal/);
+  assert.match((await send("SET_MT5", { signalIds: ["123"], copyTrades: true })).error, /Connect/);
 
   assert.deepEqual(await send("CONNECT_MT5"), { ok: true });
   assert.equal(data.mt5Status.state, "ready");
-  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5 }), { ok: true });
+  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"] }), { ok: true });
   assert.equal((await send("GET_STATE")).mt5Connection.copyTrades, false);
   assert.deepEqual(folder.rows().find(row => row[0] === "C"), ["C", "5"]);
   assert.equal(folder.rows().find(row => row[0] === "S")[1], "123");
@@ -760,7 +760,7 @@ test("public MT5 connects a shared folder and stores a minute interval while for
   await live(-24, 1);
   await waitFor(() => folder.rows().some(row => row[0] === "A" && row[4].includes("New trade opened")));
   assert.equal(folder.rows().find(row => row[0] === "S")[3], "-24");
-  assert.deepEqual(await send("TEST_MT5"), { ok: true, checkMinutes: 5 });
+  assert.deepEqual(await send("TEST_MT5"), { ok: true });
   assert.ok(folder.rows().some(row => row[0] === "A" && row[4].includes("MT5 test alert")));
 
   folder.setWritable(false);
@@ -769,11 +769,11 @@ test("public MT5 connects a shared folder and stores a minute interval while for
   await waitFor(() => data.mt5Status?.state === "permission");
   folder.setWritable(true);
   assert.deepEqual(await send("CONNECT_MT5"), { ok: true });
-  await send("SET_MT5", { signalIds: [], checkMinutes: 5 });
+  await send("SET_MT5", { signalIds: [] });
   assert.equal(folder.rows()[0][3], "0");
   assert.ok(!folder.rows().some(row => row[0] === "A"));
   const written = folder.writes();
-  await send("SET_MT5", { signalIds: [], checkMinutes: 5 });
+  await send("SET_MT5", { signalIds: [] });
   assert.equal(folder.writes(), written, "an unchanged snapshot does not rewrite the file");
 });
 
@@ -807,7 +807,7 @@ test("MT5 rejects conflicting files, preserves an existing folder, and unselects
   assert.deepEqual(await send("CONNECT_MT5", { selectionId: "valid" }), { ok: true });
   assert.equal(mt5FolderStore.get("folder").folder, defaultFolder.folder);
   assert.equal(mt5FolderStore.has("pendingFolder"), false);
-  await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: true });
+  await send("SET_MT5", { signalIds: ["123"], copyTrades: true });
   const notificationCount = notifications.filter(entry => entry.id === "signalstart-mt5-folder-permission").length;
   defaultFolder.setWritable(false);
   assert.match((await send("CONNECT_MT5")).error, /Allow on every visit/);
@@ -847,7 +847,7 @@ test("MT5 publishes the P/L, open count and copying state of each selected signa
   const second = { ...signal, id: "456", name: "Another provider", floatingValue: 9.5, floatingDisplay: "$9.50", openTrades: 3 };
   const ignored = { ...signal, id: "789", name: "Unselected" };
   data.signals = { [first.id]: first, [second.id]: second, [ignored.id]: ignored };
-  await send("SET_MT5", { signalIds: ["123", "456"], checkMinutes: 5, copyTrades: true });
+  await send("SET_MT5", { signalIds: ["123", "456"], copyTrades: true });
   const values = () => folder.signalRows().map(row => [row[0], row[1], row[3], ...row.slice(4,5), ...row.slice(6,8)]);
   assert.deepEqual(values(), [
     ["123", "Example", "-$4.25", "2", "1", "1"], ["456", "Another provider", "$9.50", "3", "1", "1"]
@@ -857,7 +857,7 @@ test("MT5 publishes the P/L, open count and copying state of each selected signa
   await send("SET_ENABLED", { id: "456", enabled: false });
   await waitFor(() => folder.signalRows()[1]?.[6] === "0");
   assert.deepEqual(values()[1], ["456", "Another provider", "$9.50", "3", "0", "0"]);
-  await send("SET_MT5", { signalIds: ["123", "456"], checkMinutes: 5, copyTrades: false });
+  await send("SET_MT5", { signalIds: ["123", "456"], copyTrades: false });
   assert.equal(values()[0].at(-1), "0");
   assert.deepEqual(values().map(row => row[0]), ["123", "456"]);
 
@@ -895,12 +895,13 @@ test("shared MT5 queue baselines both signals and preserves open trades through 
   const first = { ...signal };
   const second = { ...signal, id: "456", name: "Second", url: "https://www.signalstart.com/analysis/second/456" };
   Object.assign(data.signals, { [first.id]: first, [second.id]: second });
+  data.settings.pollMinutes = 5;
   data.mt5Connection = { signalId: first.id, checkSeconds: 12, copyTrades: true };
   delete data.mt5Trades;
   const folder = sharedMt5Folder();
   await import("../background.js?multiple-mt5-file");
   assert.deepEqual(await send("CONNECT_MT5"), { ok: true });
-  assert.deepEqual(folder.rows().find(row => row[0] === "C"), ["C", "1"], "legacy seconds migrate to a whole minute");
+  assert.deepEqual(folder.rows().find(row => row[0] === "C"), ["C", "5"], "the background interval replaces the legacy receiver interval");
   assert.equal((await send("GET_STATE")).mt5Connection.copyTrades, false, "legacy copying needs fresh arming");
 
   const row = (ticket, side = 1) => ({ ticket, symbol: "US30", side, lots: 0.1, sl: 0, tp: 0 });
@@ -913,8 +914,8 @@ test("shared MT5 queue baselines both signals and preserves open trades through 
   const old = row("existing"), sell = { ...row("shared", -1), symbol: "XAUUSD+" };
   const buy = { ...row("shared"), group: '["07/12/2026 09:31","US30"]' };
   const locked = { ...row("locked", 0), group: '["07/12/2026 09:32","US30"]' };
-  const configure = (minutes, enabled = true) => send("SET_MT5", { signalIds: ["123", "456"], checkMinutes: minutes, copyTrades: enabled });
-  assert.deepEqual(await configure(5), { ok: true });
+  const configure = (enabled = true) => send("SET_MT5", { signalIds: ["123", "456"], copyTrades: enabled });
+  assert.deepEqual(await configure(), { ok: true });
   await report(first, [old]);
   await report(second, [old]);
   assert.deepEqual(data.mt5Trades.orders, []);
@@ -934,8 +935,9 @@ test("shared MT5 queue baselines both signals and preserves open trades through 
   assert.deepEqual([buyEvent[3], sellEvent[3]], ["123", "456"]);
   assert.equal(sellEvent[4], "XAUUSD+");
   assert.notEqual(buyEvent[1], sellEvent[1]);
-  assert.deepEqual(data.mt5Trades.orders.map(order => order.status), ["sent", "skipped", "sent"]);
-  assert.deepEqual(data.mt5Trades.orders.map(order => order.tradeIndex), [1, 2, 1]);
+  assert.deepEqual(data.mt5Trades.orders.map(order => [order.status, order.symbolTradeIndex]), [
+    ["skipped", 2], ["sent", 1], ["sent", 1]
+  ]);
   assert.deepEqual([buyEvent.at(-2), sellEvent.at(-2)], ["1", "1"]);
   assert.deepEqual([buyEvent[9], sellEvent[9]], ["Example", "Second"]);
   assert.equal(auxiliaryAlarms.get("signalstart-mt5-receipts").periodInMinutes, 5);
@@ -962,14 +964,18 @@ test("shared MT5 queue baselines both signals and preserves open trades through 
   await waitFor(() => ordersOnDisk().find(row => row[1] === newId)?.at(-1) === "0");
   assert.equal(data.mt5Trades.orders.at(-1).cancelled, true);
 
-  assert.deepEqual(await configure(2), { ok: true });
-  assert.deepEqual(folder.rows().find(row => row[0] === "C"), ["C", "2"]);
-  assert.deepEqual(await configure(2, false), { ok: true });
+  assert.deepEqual(await send("SAVE_SETTINGS", { settings: { pollMinutes: 15 } }), { ok: true });
+  const scheduleFile = `schedule-${mt5FolderStore.get("folder").writer}.tsv`;
+  await waitFor(() => folder.readFile(scheduleFile)?.split("\t")[4] === "15");
+  assert.deepEqual(folder.rows().find(row => row[0] === "C"), ["C", "15"]);
+  assert.equal((await send("GET_STATE")).mt5Connection.copyTrades, true);
+  assert.equal(auxiliaryAlarms.get("signalstart-mt5-receipts").periodInMinutes, 15);
+  assert.deepEqual(await configure(false), { ok: true });
   assert.ok(ordersOnDisk().every(row => row.at(-1) === "0"));
-  assert.deepEqual(data.mt5Trades.tradeNumbers, { "123": 2, "456": 2 });
+  assert.deepEqual(data.mt5Trades.symbolTradeNumbers, { "123": { US30: 2 }, "456": { "XAUUSD+": 1, US30: 1 } });
 
   await import("../background.js?mt5-index-worker-restart");
-  assert.deepEqual(await configure(2), { ok: true });
+  assert.deepEqual(await configure(), { ok: true });
   now += 1000;
   await report(first, [old, buy]);
   now += 1000;
@@ -1075,7 +1081,7 @@ test("disarm distinguishes file failure and recovery requires explicit rearming"
   await waitFor(() => orderRows()[0] && data.mt5Trades.orders[0].status === "sent");
   const lease = Number(orderRows()[0].at(-1));
   folder.setWritable(false);
-  const paused = await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: false });
+  const paused = await send("SET_MT5", { signalIds: ["123"], copyTrades: false });
   assert.equal(paused.applied, true);
   assert.match(paused.error, /up to 30 seconds/);
   assert.ok(lease > now && lease <= now + 30_000);
@@ -1090,7 +1096,7 @@ test("disarm distinguishes file failure and recovery requires explicit rearming"
 
 test("an explicit MT5 connection waits briefly for the EA’s receiver file", async context => {
   const { folder } = await startMt5Regression("wait-for-receiver");
-  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: false }), { ok: true });
+  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"], copyTrades: false }), { ok: true });
   const candidate = sharedMt5Folder("Starting terminal", false);
   const receiver = candidate.readFile("receiver.tsv");
   await candidate.folder.removeEntry("receiver.tsv");
@@ -1141,7 +1147,7 @@ test("an explicit MT5 connection waits briefly for the EA’s receiver file", as
 
 test("folder activation survives interrupted writes, competing writers and status failures", async context => {
   const { folder } = await startMt5Regression("activation");
-  await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: false });
+  await send("SET_MT5", { signalIds: ["123"], copyTrades: false });
   const candidate = sharedMt5Folder("Candidate", false);
   candidate.interruptWrite();
   mt5FolderStore.set("pendingFolder", { id: "first", folder: candidate.folder });
@@ -1174,16 +1180,44 @@ test("folder activation survives interrupted writes, competing writers and statu
   assert.equal(data.mt5Status.folder, "Candidate");
   const snapshot = candidate.readFile("owned snapshot");
   const firstWriter = mt5FolderStore.get("writerId");
+  const previousWriter = data.mt5WriterId;
   mt5FolderStore.delete("writerId");
+  delete data.mt5WriterId;
   mt5FolderStore.set("pendingFolder", { id: "other-writer", folder: candidate.folder });
   assert.match((await send("CONNECT_MT5", { selectionId: "other-writer" })).error, /Another browser installation/);
   assert.equal(candidate.readFile("owned snapshot"), snapshot);
   mt5FolderStore.set("writerId", firstWriter);
+  data.mt5WriterId = previousWriter;
+});
+
+test("the original MT5 folder can be reselected after the browser evicts IndexedDB", async () => {
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const connected = sharedMt5Folder("Existing MT5 connection");
+  const legacy = crypto.randomUUID();
+  const saved = mt5FolderStore.get("folder");
+  mt5FolderStore.set("folder", { ...saved, id: "legacy-folder", writer: legacy });
+  mt5FolderStore.set("writerId", legacy);
+  connected.setFile(`writer-${legacy}.claim`, "");
+  delete data.mt5WriterId;
+  await import("../background.js?mt5-before-eviction");
+  assert.deepEqual(await send("CONNECT_MT5"), { ok: true });
+  assert.equal(data.mt5WriterId, legacy, "migrate the existing writer without changing its claim");
+
+  mt5FolderStore.clear();
+  await import("../background.js?mt5-after-eviction");
+  assert.match((await send("CONNECT_MT5")).error, /lost the saved MT5 folder selection/);
+  assert.equal(data.mt5Status.state, "setup");
+  mt5FolderStore.set("pendingFolder", { id: "restore-original-folder", folder: connected.folder });
+  assert.deepEqual(await send("CONNECT_MT5", { selectionId: "restore-original-folder" }), { ok: true });
+  assert.equal(mt5FolderStore.get("folder").writer, legacy);
+  const claims = [];
+  for await (const name of connected.folder.keys()) if (name.endsWith(".claim")) claims.push(name);
+  assert.deepEqual(claims, [`writer-${legacy}.claim`]);
 });
 
 test("a concurrent first-time claim preserves the other profile's files", async () => {
   const { folder } = await startMt5Regression("claim-race");
-  await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: false });
+  await send("SET_MT5", { signalIds: ["123"], copyTrades: false });
   const candidate = sharedMt5Folder("Concurrent candidate", false);
   const other = "11111111-1111-1111-1111-111111111111";
   const keys = candidate.folder.keys;
@@ -1289,21 +1323,21 @@ test("the extension-selected signal buffers direction samples while trade copyin
   const { folder, orderRows } = await startMt5Regression("direction-feed");
   const source = { ...signal, id: "423987", name: "Sample FX", url: "https://www.signalstart.com/analysis/sample-fx/423987" };
   data.signals[source.id] = source;
-  assert.deepEqual(await send("SET_MT5", { signalIds: [source.id], checkMinutes: 5, copyTrades: false }), { ok: true });
-  assert.equal((await send("GET_STATE")).mt5DirectionSignalId, source.id);
+  assert.deepEqual(await send("SET_MT5", { signalIds: [source.id], copyTrades: false }), { ok: true });
+  assert.deepEqual((await send("GET_STATE")).mt5DirectionSignalIds, [source.id]);
   const writer = mt5FolderStore.get("folder").writer;
-  const name = `direction-${writer}.tsv`;
-  const rows = () => folder.readFile(name)?.trimEnd().split("\r\n").slice(1,-1).map(line => line.split("\t")) || [];
+  const name = `direction-${source.id}-${writer}.tsv`;
+  const rows = (id = source.id) => folder.readFile(`direction-${id}-${writer}.tsv`)?.trimEnd().split("\r\n").slice(1,-1).map(line => line.split("\t")) || [];
   const report = (count, pl, sourceAt = now, documentId = "source-tab", key = '["07/12/2026","EURUSD"]', url = source.url) =>
     new Promise(resolve => {
       listeners.message({ type: "LIVE_MT5_DIRECTION", payload: {
         url, capturedAt: now, sourceAt, count, key: count === 1 ? key : null, pl
       } }, { url, frameId: 0, documentId }, resolve);
     });
-  const observeTrades = trades => new Promise(resolve => {
+  const observeTrades = (trades, sourceAt = now) => new Promise(resolve => {
     const url = source.url;
     listeners.message({ type: "LIVE_MT5_TRADES",
-      payload: { url, capturedAt: now, sourceAt: now, online: true, count: trades.length, rows: trades } },
+      payload: { url, capturedAt: now, sourceAt, online: true, count: trades.length, rows: trades } },
     { url, frameId: 0, documentId: "source-tab" }, resolve);
   });
   await observeTrades([]);
@@ -1315,12 +1349,17 @@ test("the extension-selected signal buffers direction samples while trade copyin
   await report(1, -11, now, "duplicate-tab");
   now += 1000;
   await report(1, -4, openedAt); // An unchanged provider sample supplies no new evidence.
-  now += 5000;
+  now += 1000;
   await report(1, -3);
   await waitFor(() => rows().length === 4);
   assert.deepEqual(rows().map(row => Number(row[2])), [-1, 0, 1, 1]);
   assert.deepEqual(rows().filter(row => row[2] === "1").map(row => Number(row[3])), [-5, -3]);
   assert.equal(rows().find(row => row[2] === "1")[6], "1");
+  const latestSourceAt = now;
+  now += 1000;
+  await observeTrades([{ ...copyRow("estimate-replacement"), symbol: "EURUSD", group: '["07/12/2026","EURUSD"]' }], latestSourceAt);
+  await report(1, -3, latestSourceAt);
+  await waitFor(() => rows().at(-1)?.[2] === "-1");
   now += 5000;
   await report(1, -3, null);
   await waitFor(() => rows().at(-1)?.[2] === "-1");
@@ -1328,33 +1367,299 @@ test("the extension-selected signal buffers direction samples while trade copyin
   assert.equal(folder.readFile(name).split("\r\n")[0].split("\t").at(-1), source.id);
   assert.deepEqual(rows().filter(row => row[2] === "1").map(row => row[5]), ["EURUSD", "EURUSD"]);
 
-  // Switching the extension's first selection discards samples from the old source.
-  await send("SET_MT5", { signalIds: [signal.id, source.id], checkMinutes: 5, copyTrades: false });
-  assert.equal((await send("GET_STATE")).mt5DirectionSignalId, signal.id);
-  assert.equal(rows().length, 0);
+  // Both sources retain independent observations, including simultaneous openings.
+  await send("SET_MT5", { signalIds: [signal.id, source.id], copyTrades: false });
+  assert.deepEqual((await send("GET_STATE")).mt5DirectionSignalIds, [signal.id, source.id]);
   now += 5000;
-  await report(1, 4);
-  assert.equal(rows().length, 0);
-  now += 5000;
+  await report(0, 0);
   await report(0, 0, now, "next-tab", null, signal.url);
   now += 5000;
-  await report(1, 3, now, "next-tab", '["07/12/2026","GBPJPY"]', signal.url);
-  await waitFor(() => rows().at(-1)?.[5] === "GBPJPY");
-  assert.equal(folder.readFile(name).split("\r\n")[0].split("\t").at(-1), signal.id);
-
-  assert.equal((await send("GET_STATE")).mt5Connection.copyTrades, false);
+  await report(1, -5, now, "source-tab", '["08/12/2026","GBPUSD"]');
+  await report(1, 3, now, "next-tab", '["08/12/2026","GBPJPY"]', signal.url);
+  await waitFor(() => rows().at(-1)?.[5] === "GBPUSD" && rows(signal.id).at(-1)?.[5] === "GBPJPY");
+  // A verified order and an estimate must never be produced for the same visible opening.
+  await send("SET_MT5", { signalIds: [signal.id, source.id], copyTrades: true });
+  now += 5000;
+  await observeTrades([]);
+  await report(0, 0);
+  now += 5000;
+  const group = '["08/12/2026","EURUSD"]';
+  await observeTrades([{ ...copyRow("visible"), symbol: "EURUSD", group }]);
+  await report(1, 3, now, "source-tab", group);
+  await waitFor(() => rows().at(-1)?.[2] === "-1" && orderRows().some(row => row[4] === "EURUSD"));
+  now += 5000;
+  await observeTrades([]);
+  await report(0, 0);
+  now += 5000;
+  await observeTrades([{ ...copyRow("locked"), symbol: "GBPUSD", group: '["08/12/2026","GBPUSD"]', side: 0, lots: null }]);
+  await report(1, -1, now, "source-tab", '["08/12/2026","GBPUSD"]');
+  await waitFor(() => rows().at(-1)?.[5] === "GBPUSD");
+  assert.ok(!orderRows().some(row => row[4] === "GBPUSD"));
   await send("SET_ENABLED", { id: signal.id, enabled: false });
-  await waitFor(() => rows().length === 0);
-  assert.equal((await send("GET_STATE")).mt5DirectionSignalId, "");
-  await send("SET_MT5", { signalIds: [], checkMinutes: 5, copyTrades: false });
+  await waitFor(() => rows(signal.id).length === 0);
+  assert.deepEqual((await send("GET_STATE")).mt5DirectionSignalIds, [source.id]);
+  assert.equal(rows().at(-1)[5], "GBPUSD");
+  await send("SET_MT5", { signalIds: [], copyTrades: false });
   assert.equal(rows().length, 0);
 });
+
+for (const [existingCount, trigger] of [[0, "poll"], [3, "poll"], [1, "live"], [0, "live"], [0, "poll-retry"]]) {
+  test(`a ${trigger} update alerts and checks a locked opening from ${existingCount} to ${existingCount + 1}`, async context => {
+    const { folder, orderRows } = await startMt5Regression(`opening-${trigger}-${existingCount}`);
+    const writer = mt5FolderStore.get("folder").writer;
+    const name = `direction-123-${writer}.tsv`;
+    const rows = () => (folder.readFile(name) || "").trimEnd().split("\r\n").slice(1, -1).map(line => line.split("\t"));
+    const schedule = () => folder.readFile(`schedule-${writer}.tsv`);
+    const setTimer = globalThis.setTimeout;
+    const followups = [];
+    context.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== 8000) return setTimer(callback, ms, ...args);
+      followups.push(callback);
+      return { unref() {} };
+    });
+    const before = Date.now() - 5000;
+    const existing = Array.from({ length: existingCount }, () => ["04/12/2026", "AUDCAD"]);
+    const added = ["09/12/2026", "AUDCAD"];
+    data.signals["123"] = { ...signal, openTrades: existingCount, openTradesSampleAt: before, sampleAt: before,
+      openTradeKeys: existing.map(row => JSON.stringify(row)) };
+    data.settings = { ...data.settings, notificationsEnabled: true, alertOnOpenTrades: true };
+    const page = (open, pl) => htmlResponse(pl, open.length, open);
+    let incomplete = trigger === "poll-retry";
+    fetchImpl = async () => {
+      if (incomplete) {
+        incomplete = false;
+        return htmlResponse("-$1.00", 1);
+      }
+      return page([...existing, added], "-$1.00");
+    };
+    context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+
+    if (trigger === "live") {
+      const payload = { url: signal.url, openTrades: existingCount + 1, capturedAt: performance.timeOrigin + performance.now(),
+        openTradeKeys: existingCount ? [...existing, added].map(row => JSON.stringify(row)) : null };
+      let finishNotification;
+      if (existingCount === 0) {
+        context.mock.method(chrome.notifications, "create", async id => {
+          if (finishNotification) return id;
+          return new Promise(resolve => { finishNotification = () => resolve(id); });
+        });
+      }
+      const observed = send("LIVE_STATS", { payload });
+      try {
+        if (existingCount === 0) await waitFor(() => finishNotification && rows().some(row => row[7] === "1"));
+      } finally {
+        finishNotification?.();
+        await observed;
+      }
+    } else {
+      await send("POLL_NOW");
+    }
+    await waitFor(() => rows().some(row => row[7] === "1") && data.mt5Alerts.length === 1);
+    assert.match(data.mt5Alerts[0].title, /New trade opened/);
+    assert.equal(rows()[0][2], String(existingCount + 1));
+    assert.equal(rows()[0][4], added[0]);
+    assert.equal(rows()[0][5], added[1]);
+    assert.equal(rows()[0][0], rows()[0][1], "the opening uses the time of the refresh");
+    assert.equal(rows()[0][6], "1");
+    assert.equal(orderRows().length, 0);
+    assert.match(data.mt5Trades.estimateNotes["123"].text, /queued for direction estimation/);
+    assert.equal(followups.length, 1);
+    const openingSchedule = schedule();
+    assert.deepEqual(openingSchedule.split("\r\n")[0].split("\t").slice(4), [
+      String(alarm.periodInMinutes), String(alarm.scheduledTime)
+    ]);
+
+    fetchImpl = async () => page([added, ...existing], "-$2.00");
+    await new Promise(resolve => setTimer(resolve, 5));
+    await followups.shift()();
+    await waitFor(() => rows().at(-1)?.[3] === "-2.000000");
+    assert.equal(rows().filter(row => row[7] === "1").length, 1);
+    assert.equal(schedule(), openingSchedule, "P/L follow-ups do not wake the idle receiver");
+
+    fetchImpl = async () => page(existing, "$0.00");
+    await new Promise(resolve => setTimer(resolve, 5));
+    await send("POLL_NOW");
+    await waitFor(() => rows().at(-1)?.[2] === "-1");
+    const closeFile = `closes-${writer}.tsv`;
+    await waitFor(() => folder.readFile(closeFile)?.includes("\nG\t") && schedule() !== openingSchedule);
+    const queuedAt = Number(folder.readFile(closeFile).split("\r\n")[1].split("\t")[2]);
+    assert.ok(queuedAt >= before);
+    fetchImpl = async () => { throw new Error("A closed estimate must stop fetching."); };
+    for (const followup of followups) await followup();
+    assert.equal(data.mt5Trades.closes.filter(close => close.group).length, 1);
+  });
+}
+
+for (const [limit, minutes, age, eligible] of [
+  [undefined, 5, 566_000, true], [4, 5, 600_001, false],
+  [12, 5, 660_000, true], [10, 15, 915_000, true]
+]) {
+  test(`estimated opening with a previous count ${age}ms old at a ${minutes}-minute interval`, async context => {
+    chrome.runtime.getManifest ??= () => ({ name: "SignalStart Watcher (dev)" });
+    delete data.settings.maxPreviousTradeCountAgeMinutes;
+    const { folder } = await startMt5Regression(`old-opening-baseline-${age}`);
+    await send("SAVE_SETTINGS", { settings: { pollMinutes: minutes,
+      ...(limit !== undefined && { maxPreviousTradeCountAgeMinutes: limit }) } });
+    assert.equal(data.settings.maxPreviousTradeCountAgeMinutes, Math.max(10, limit ?? 10));
+    const now = Date.now();
+    context.mock.method(Date, "now", () => now);
+    context.mock.method(performance, "now", () => now - performance.timeOrigin);
+    const setTimer = globalThis.setTimeout;
+    context.mock.method(globalThis, "setTimeout", (callback, delay, ...args) =>
+      delay === 8000 ? { unref() {} } : setTimer(callback, delay, ...args));
+    data.signals["123"] = { ...signal, openTradesSampleAt: now - age, openTradeKeys: [] };
+    fetchImpl = async () => htmlResponse("-$1.00", 1, [["09/12/2026", "XAUUSDM"]]);
+    context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+
+    await send("POLL_NOW");
+    const writer = mt5FolderStore.get("folder").writer;
+    const path = `direction-123-${writer}.tsv`;
+    assert.match(data.mt5Trades.estimateNotes["123"].text, eligible ? /queued for direction estimation/ : /previous open-trade count was too old/);
+    assert.equal(!!folder.readFile(path), eligible);
+  });
+}
+
+for (const [label, seconds, lossAt] of [["legacy", null, 240_000], ["default", 270, 240_000],
+  ["custom shorter", 180, 160_000], ["custom longer", 600, 480_000]]) {
+  test(`the ${label} follow-up window delivers slow P/L changes and stops at the EA deadline`, async context => {
+    chrome.runtime.getManifest ??= () => ({ name: "SignalStart Watcher (dev)" });
+    const { folder } = await startMt5Regression(`gold-slow-direction-${label}`);
+    if (seconds !== null) folder.setFile("receiver-estimates.tsv", `SSE1\t12345\tDemo\t${seconds}\r\n`);
+    const now = Date.now();
+    let elapsed = 0;
+    context.mock.method(Date, "now", () => now + elapsed);
+    context.mock.method(performance, "now", () => now - performance.timeOrigin + elapsed);
+    const setTimer = globalThis.setTimeout;
+    const followups = [];
+    context.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== 8000) return setTimer(callback, ms, ...args);
+      followups.push(callback);
+      return { unref() {} };
+    });
+    const open = [["09/12/2026", "XAUUSDM"]];
+    const path = `direction-123-${mt5FolderStore.get("folder").writer}.tsv`;
+    const samples = () => folder.readFile(path)?.trimEnd().split("\r\n").slice(1, -1)
+      .map(line => line.split("\t")) || [];
+    data.signals["123"] = { ...signal, openTradesSampleAt: now - 5_000, openTradeKeys: [] };
+    context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+    fetchImpl = async () => htmlResponse("-$3.29", 1, open);
+    await send("POLL_NOW");
+    await waitFor(() => samples()[0]?.[7] === "1");
+
+    for (elapsed = 8_000; elapsed < (seconds ?? 270) * 1000; elapsed += 8_000) {
+      const pl = elapsed < 120_000 ? "-$3.29" : elapsed < lossAt ? "-$6.19" : "-$9.10";
+      const incomplete = elapsed === 32_000;
+      fetchImpl = async () => htmlResponse(pl, 1, incomplete ? undefined : open);
+      assert.equal(followups.length, 1);
+      await followups.shift()();
+      if (!incomplete) await waitFor(() => Number(samples().at(-1)?.[0]) === now + elapsed);
+    }
+    assert.equal(followups.length, 0, "the extension stops checking after the bounded opening window");
+    assert.deepEqual([...new Set(samples().map(row => row[3]))], ["-3.290000", "-6.190000", "-9.100000"]);
+    assert.ok(samples().every(row => row[2] === "1"), "a partial response did not report a closed or replaced trade");
+    assert.equal(samples().filter(row => row[7] === "1").length, 1);
+  });
+}
+
+test("unusable EA settings stop an earlier estimate when the open trades change", async context => {
+  const { folder } = await startMt5Regression("invalid-estimate-window");
+  const path = `direction-123-${mt5FolderStore.get("folder").writer}.tsv`;
+  const samples = () => folder.readFile(path)?.trimEnd().split("\r\n").slice(1, -1).map(line => line.split("\t")) || [];
+  const first = ["09/12/2026 14:00:07", "GBPUSD"];
+  const second = ["09/12/2026 15:00:12", "GBPUSD"];
+  data.signals["123"] = { ...signal, openTradesSampleAt: Date.now() - 5000, openTradeKeys: [] };
+  context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+
+  folder.setFile("receiver-estimates.tsv", "SSE1\t12345\tDemo\t600\r\n");
+  fetchImpl = async () => htmlResponse("-$1.00", 1, [first]);
+  await send("POLL_NOW");
+  await waitFor(() => samples()[0]?.[7] === "1");
+
+  folder.setFile("receiver-estimates.tsv", "SSE1\t99999\tDemo\t600\r\n");
+  fetchImpl = async () => htmlResponse("-$2.00", 2, [second, first]);
+  await send("POLL_NOW");
+  await waitFor(() => samples().at(-1)?.[2] === "-1");
+  assert.match(data.mt5Trades.estimateNotes["123"].text, /Could not validate the direction follow-up window/);
+  assert.equal(samples().filter(row => row[7] === "1").length, 1);
+});
+
+test("a refresh that shows a different trade records a skip without arming an estimate", async context => {
+  const { folder, orderRows } = await startMt5Regression("recheck-different-opening");
+  const before = Date.now() - 5000;
+  data.signals["123"] = { ...signal, openTrades: 0, openTradesSampleAt: before, openTradeKeys: [] };
+  fetchImpl = async () => htmlResponse("-$2.00", 1, [["09/12/2026", "XAUUSD"]]);
+  context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+
+  await send("LIVE_STATS", { payload: {
+    url: signal.url, openTrades: 1, openTradeKeys: ['["09/12/2026","AUDCAD"]'],
+    capturedAt: performance.timeOrigin + performance.now()
+  } });
+  assert.match(data.mt5Trades.estimateNotes["123"].text, /could not confirm the same opening/);
+  assert.equal(folder.readFile(`direction-123-${mt5FolderStore.get("folder").writer}.tsv`), undefined);
+  assert.equal(orderRows().length, 0);
+});
+
+for (const ambiguous of [false, true]) {
+  test(`a live count jump ${ambiguous ? "isolates the unique addition" : "queues each identifiable opening"}`, async context => {
+    const { folder, orderRows } = await startMt5Regression(`batch-opening-${ambiguous}`);
+    const before = Date.now() - 5000;
+    const old = ["08/12/2026", "AUDCAD"];
+    const first = ["09/12/2026 09:31", "AUDCAD"];
+    const second = ["09/12/2026 09:32", "AUDCAD"];
+    const open = [old, ambiguous ? old : first, second];
+    data.signals["123"] = { ...signal, openTrades: 1, openTradesSampleAt: before,
+      openTradeKeys: [JSON.stringify(old)] };
+    let requests = 0;
+    fetchImpl = async () => { requests++; return htmlResponse("-$2.00", 3, open); };
+    context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+    const setTimer = globalThis.setTimeout;
+    const followups = [];
+    context.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== 8000) return setTimer(callback, ms, ...args);
+      followups.push(callback);
+      return { unref() {} };
+    });
+
+    await send("LIVE_STATS", { payload: {
+      url: signal.url, openTrades: 3, openTradeKeys: open.map(row => JSON.stringify(row)),
+      capturedAt: performance.timeOrigin + performance.now()
+    } });
+    const writer = mt5FolderStore.get("folder").writer;
+    const file = `direction-123-${writer}.tsv`;
+    const samples = () => folder.readFile(file)?.trimEnd().split("\r\n").slice(1, -1).map(line => line.split("\t")) || [];
+    await waitFor(() => samples().some(row => row[7] === "1"));
+    assert.equal(requests, 1, "one immediate refresh covers all added trades");
+    assert.equal(followups.length, 1, "one P/L sampling loop serves the whole basket");
+    const [opening] = samples();
+    assert.deepEqual(opening.slice(2), [
+      "3", "-2.000000", second[0], "AUDCAD", ambiguous ? "1" : "2", "1", ambiguous ? "1|-" : `1|${first[0]}=1`
+    ]);
+    assert.equal(data.mt5Trades.symbolTradeNumbers["123"].AUDCAD, ambiguous ? 1 : 2);
+    assert.match(data.mt5Trades.estimateNotes["123"].text, ambiguous ? /1 of 2 openings/ : /2 of 2 openings/);
+    assert.deepEqual(orderRows(), []);
+
+    fetchImpl = async () => htmlResponse("-$3.00", 3, [...open].reverse());
+    await new Promise(resolve => setTimer(resolve, 5));
+    await followups.shift()();
+    await waitFor(() => samples().at(-1)?.[3] === "-3.000000");
+    assert.equal(samples().filter(row => row[7] === "1").length, 1);
+    assert.equal(samples().at(-1).length, 7, "follow-ups carry one shared P/L sample");
+
+    fetchImpl = async () => htmlResponse("-$1.00", 2, open.slice(0, 2));
+    await new Promise(resolve => setTimer(resolve, 5));
+    await send("POLL_NOW");
+    await waitFor(() => samples().at(-1)?.[2] === "-1");
+    const groups = data.mt5Trades.closes.filter(close => close.group);
+    assert.deepEqual(groups.map(close => close.sourceGroup), [JSON.stringify(second)]);
+  });
+}
 
 function copyRow(ticket) {
   return { ticket, side: 1, symbol: "US30", lots: 0.1, sl: 0, tp: 0 };
 }
 
 async function startMt5Regression(name) {
+  data.settings.pollMinutes = 5;
   data.mt5Status = undefined;
   data.mt5Connection = undefined;
   data.mt5Trades = undefined;
@@ -1363,7 +1668,7 @@ async function startMt5Regression(name) {
   const folder = sharedMt5Folder();
   await import(`../background.js?${name}`);
   assert.deepEqual(await send("CONNECT_MT5"), { ok: true });
-  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"], checkMinutes: 5, copyTrades: true }), { ok: true });
+  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"], copyTrades: true }), { ok: true });
   const report = (rows, sourceAt = Date.now(), online = true) => new Promise(resolve => {
     listeners.message({ type: "LIVE_MT5_TRADES", payload: {
       url: signal.url, capturedAt: Date.now(), sourceAt, online, rows, count: rows.length
@@ -1371,3 +1676,265 @@ async function startMt5Regression(name) {
   });
   return { folder, report, orderRows: () => folder.rows().filter(row => row[0] === "O") };
 }
+
+
+test("panel direction samples track an existing open trade without authorizing an entry", async context => {
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, orderRows } = await startMt5Regression("panel-direction");
+  assert.deepEqual(await send("SET_MT5", { signalIds: ["123"], copyTrades: false }), { ok: true });
+  const writer = mt5FolderStore.get("folder").writer;
+  const path = `panel-direction-${writer}.tsv`;
+  const rows = () => folder.readFile(path)?.trimEnd().split("\r\n").slice(1,-1).map(line => line.split("\t")) || [];
+  const existing = ["08/12/2026 09:31", "GBPUSD"];
+  data.signals["123"] = { ...signal, openTrades: 1, sampleAt: Date.now() - 1000 };
+  const fetchBefore = fetchImpl;
+  context.after(() => { fetchImpl = fetchBefore; });
+
+  fetchImpl = async () => htmlResponse("-$1.25", 1, [existing]);
+  await send("POLL_NOW");
+  await waitFor(() => rows()[0]?.[4] === "-1.250000");
+  const [first] = rows();
+  assert.deepEqual(first.slice(0, 2), ["123", "GBPUSD"]);
+
+  fetchImpl = async () => htmlResponse("-$2.75", 1, [existing]);
+  await send("POLL_NOW");
+  const [next] = rows();
+  assert.equal(next[2], first[2]);
+  assert.equal(next[4], "-2.750000");
+  assert.equal(folder.readFile(`direction-123-${writer}.tsv`), undefined);
+  assert.deepEqual(orderRows(), []);
+
+  fetchImpl = async () => htmlResponse("-$6.00", 2, [existing, ["08/12/2026 09:32", "AUDCAD"]]);
+  await send("POLL_NOW");
+  assert.deepEqual(rows(), []);
+
+  const added = ["08/12/2026 09:32", "GBPUSD"];
+  fetchImpl = async () => htmlResponse("-$3.00", 2, [existing, added]);
+  await send("POLL_NOW");
+  const [basket] = rows();
+  assert.deepEqual(basket.slice(0, 2), ["123", "GBPUSD"]);
+  assert.notEqual(basket[2], first[2]);
+
+  fetchImpl = async () => htmlResponse("-$5.00", 2, [added, existing]);
+  await send("POLL_NOW");
+  assert.equal(rows()[0][2], basket[2]);
+  assert.equal(rows()[0][4], "-5.000000");
+  assert.equal(folder.readFile(`direction-123-${writer}.tsv`), undefined);
+  assert.deepEqual(orderRows(), []);
+});
+
+test("the first background refresh can close one of several verified copies", async context => {
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, report, orderRows } = await startMt5Regression("polled-verified-close");
+  const older = { ...copyRow("older"), symbol: "EURUSD", group: '["07/12/2026","EURUSD"]' };
+  const newer = { ...copyRow("newer"), symbol: "GBPUSD", group: '["08/12/2026","GBPUSD"]' };
+  await report([]);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await report([older, newer]);
+  await waitFor(() => orderRows().length === 2);
+  const removed = orderRows().find(row => row[4] === "GBPUSD")[1];
+  const remaining = orderRows().find(row => row[4] === "EURUSD")[1];
+  folder.receipts([[removed, "filled", "123", "Deal confirmed"], [remaining, "filled", "456", "Deal confirmed"]]);
+  const resumed = await new Promise(resolve => listeners.message({ type: "RESUME_MONITORING" },
+    { url: new URL("../popup.html", import.meta.url).href }, resolve));
+  assert.deepEqual(resumed, { ok: true });
+  assert.ok(data.mt5Trades.orders.every(order => order.status === "filled"), "the popup waits for receipts to be recorded");
+  fetchImpl = async () => ({ ok: true, text: async () => `
+    <li>Floating PL: <span class="pull-right">-$1.00</span></li>
+    <a href="#openTradesListData">Open Trades (1)</a>
+    <table id="openTradesTable">
+      <thead><tr><th>Open Date</th><th>Symbol</th><th>Action</th><th>Lots</th></tr></thead>
+      <tbody><tr data-trade-id="older"><td>07/12/2026</td><td>EURUSD</td><td>Buy</td><td>0.1</td></tr></tbody>
+    </table>` });
+  context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await send("POLL_NOW");
+  const file = `closes-${mt5FolderStore.get("folder").writer}.tsv`;
+  await waitFor(() => folder.readFile(file)?.includes(`\nX\t${removed}\t`));
+  assert.ok(!folder.readFile(file).includes(`\nX\t${remaining}\t`));
+});
+
+test("a fresh live update closes a removed verified copy while an estimated opening remains", async context => {
+  const started = Date.now();
+  let now = started;
+  context.mock.method(Date, "now", () => now);
+  context.mock.method(performance, "now", () => now - performance.timeOrigin);
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, report, orderRows } = await startMt5Regression("close-while-estimating");
+  const first = { ...copyRow("first"), symbol: "GBPUSD", side: -1, group: '["09/12/2026 14:00:07","GBPUSD"]' };
+  const group = '["09/12/2026 15:00:12","GBPUSD"]';
+  const second = { fallback: group, group, symbol: "GBPUSD" };
+  const writer = mt5FolderStore.get("folder").writer;
+  await report([]);
+  now += 5000;
+  await report([first]);
+  await waitFor(() => orderRows().length === 1);
+  const firstId = orderRows()[0][1];
+  data.signals["123"] = { ...signal, openTrades: 1, openTradesSampleAt: now, openTradeKeys: [first.group] };
+  now += 5000;
+  fetchImpl = async () => ({ ok: true, text: async () => `
+    <li>Floating PL: <span>-$1.00</span></li><a href="#openTradesListData">Open Trades (2)</a>
+    <table id="openTradesTable"><thead><tr><th>Open Date</th><th>Symbol</th><th>Action</th></tr></thead><tbody>
+      <tr><td>09/12/2026 15:00:12</td><td>GBPUSD</td><td><span class="fa-lock"></span></td></tr>
+      <tr data-trade-id="first"><td>09/12/2026 14:00:07</td><td>GBPUSD</td><td>Sell</td></tr>
+    </tbody></table>` });
+  context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+  await send("POLL_NOW");
+  await waitFor(() => folder.readFile(`direction-123-${writer}.tsv`)?.includes("\tGBPUSD\t2\t1"));
+
+  now += 5000;
+  await report([second, first]);
+  now += 5000;
+  await report([second]);
+  const file = `closes-${writer}.tsv`;
+  await waitFor(() => folder.readFile(file)?.includes(`\nX\t${firstId}\t`));
+  assert.deepEqual(data.mt5Trades.closes.map(close => close.sourceGroup), [first.group, first.group]);
+  assert.equal(data.mt5Trades.orders.length, 1, "the estimated opening did not become a verified copy");
+});
+
+test("one fresh update after a worker restart queues every identifiable copied position that closed", async context => {
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, report, orderRows } = await startMt5Regression("close-after-worker-restart");
+  const first = { ...copyRow("first"), symbol: "GBPUSD", group: '["09/12/2026 14:00:07","GBPUSD"]' };
+  const second = { ...copyRow("second"), symbol: "GBPUSD", group: '["09/12/2026 15:00:12","GBPUSD"]' };
+  await report([]);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await report([second, first]);
+  await waitFor(() => orderRows().length === 2);
+  const ids = orderRows().map(row => row[1]).sort();
+  folder.receipts(ids.map((id, index) => [id, "filled", String(300 + index), "Deal confirmed"]));
+  listeners.alarm({ name: "signalstart-mt5-receipts" });
+  await waitFor(() => data.mt5Trades.orders.every(order => order.status === "filled"));
+  data.signals["123"] = { ...signal, openTrades: 2, openTradesSampleAt: Date.now(), openTradeKeys: [first.group, second.group] };
+  await import("../background.js?restart-before-verified-close");
+
+  fetchImpl = async () => htmlResponse("-$1.00", 2);
+  context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+  const file = `closes-${mt5FolderStore.get("folder").writer}.tsv`;
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await send("POLL_NOW");
+  assert.equal(folder.readFile(file), undefined, "an incomplete response cannot authorize a close");
+  assert.deepEqual(data.signals["123"].openTradeKeys, [first.group, second.group]);
+  fetchImpl = async () => htmlResponse("$0.00", 0);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await send("POLL_NOW");
+  await waitFor(() => folder.readFile(file)?.includes("\nX\t"));
+  const closes = () => folder.readFile(file).trimEnd().split("\r\n").slice(1, -1).map(row => row.split("\t"));
+  assert.deepEqual(closes().filter(row => row[0] === "X").map(row => row[1]).sort(), ids);
+  assert.equal(closes().filter(row => row[0] === "G").length, 2);
+  const delivered = folder.readFile(file);
+  await send("POLL_NOW");
+  assert.equal(folder.readFile(file), delivered, "an unchanged flat update does not duplicate the close requests");
+});
+
+test("MT5 counts trades independently per symbol and publishes the leading displayed trade index", async context => {
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  context.mock.method(Date, "now", () => now);
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, report, orderRows } = await startMt5Regression("symbol-trade-index");
+  data.mt5Trades = { ...data.mt5Trades, tradeNumbers: { "123": 20 } };
+  const indicesFile = `indices-${mt5FolderStore.get("folder").writer}.tsv`;
+  const indices = () => folder.readFile(indicesFile)?.trimEnd().split("\r\n").slice(1, -1).map(row => row.split("\t"));
+  assert.deepEqual(indices(), [], "the index feed is available even before the first counted trade");
+  data.signals["123"] = { ...signal, openTrades: 4, openTradeSymbols: ["EURUSD", "GBPUSD"] };
+  const row = (ticket, symbol) => ({ ...copyRow(ticket), symbol });
+  const baseline = row("existing", "GBPUSD");
+  const eur1 = row("eur-1", "EURUSD"), gbp1 = row("gbp-1", "GBPUSD"), eur2 = row("eur-2", "eurusd");
+  await report([baseline]);
+  now += 5000;
+  await report([baseline, eur1, gbp1]);
+  await waitFor(() => orderRows().length === 2);
+  assert.deepEqual(orderRows().map(order => [order[4], order.at(-2)]), [["EURUSD", "1"], ["GBPUSD", "1"]]);
+  now += 5000;
+  await report([baseline, eur1, gbp1, eur2]);
+  await waitFor(() => indices()?.[0]?.[2] === "2");
+  assert.deepEqual(indices(), [["123", "EURUSD", "2"]]);
+  assert.deepEqual(data.mt5Trades.symbolTradeNumbers, { "123": { EURUSD: 2, GBPUSD: 1 } });
+  assert.deepEqual(data.mt5Trades.tradeNumbers, { "123": 20 }, "old totals are retained without seeding a symbol");
+  assert.equal(orderRows().find(order => order[4] === "eurusd").at(-2), "2");
+});
+
+test("MT5 queues new GBPUSD sells after the first fill, newest first within the same update", async context => {
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  context.mock.method(Date, "now", () => now);
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, report, orderRows } = await startMt5Regression("subsequent-sells");
+  const sell = (ticket, time, lots) => ({ ...copyRow(ticket), symbol: "GBPUSD", side: -1, lots,
+    group: JSON.stringify([`09.12.2026 ${time}`, "GBPUSD"]) });
+  const first = sell("first", "14:00:07", 0.01);
+  const second = sell("second", "15:00:12", 0.02);
+  const third = sell("third", "15:00:13", 0.03);
+
+  await report([]);
+  now += 5000;
+  await report([first]);
+  await waitFor(() => data.mt5Trades.orders[0]?.status === "sent");
+  const [{ id }] = data.mt5Trades.orders;
+  folder.receipts([[id, "filled", "1144", "Deal confirmed"]]);
+  listeners.alarm({ name: "signalstart-mt5-receipts" });
+  await waitFor(() => data.mt5Trades.orders[0].status === "filled");
+
+  now += 5000;
+  await report([first, second, third]);
+  await waitFor(() => orderRows().length === 2);
+  assert.deepEqual(orderRows().map(order => [order[4], order[5], order[6], order.at(-2)]), [
+    ["GBPUSD", "-1", "0.03", "3"], ["GBPUSD", "-1", "0.02", "2"]
+  ]);
+  assert.equal(new Set(data.mt5Trades.orders.map(order => order.id)).size, 3);
+
+  now += 5000;
+  await report([third, second, first]);
+  assert.equal(data.mt5Trades.orders.length, 3, "reordering the existing positions does not copy them again");
+});
+
+test("MT5 queues a close on the first fresh removal without closing reordered or indistinguishable rows", async context => {
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  context.mock.method(Date, "now", () => now);
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, report, orderRows } = await startMt5Regression("copy-closes");
+  const file = `closes-${mt5FolderStore.get("folder").writer}.tsv`;
+  const closes = () => folder.readFile(file)?.trimEnd().split("\r\n").slice(1, -1).map(line => line.split("\t")) || [];
+  const oldGroup = '["07/12/2026","EURCAD"]';
+  const newGroup = '["08/12/2026","EURCAD"]';
+  const older = { fallback: oldGroup, group: oldGroup, symbol: "EURCAD" };
+  const newest = { ...copyRow("newest"), group: newGroup, symbol: "EURCAD", tp: 1.55 };
+
+  await report([older, older]);
+  now += 5000;
+  await report([newest, older, older]);
+  await waitFor(() => orderRows().length === 1);
+  const orderId = orderRows()[0][1];
+  const copiedOrder = () => data.mt5Trades.orders.find(order => order.id === orderId);
+  await waitFor(() => copiedOrder().status === "sent");
+  folder.receipts([[orderId, "filled", "1144", "Deal confirmed"]]);
+  listeners.alarm({ name: "signalstart-mt5-receipts" });
+  await waitFor(() => copiedOrder().status === "filled");
+
+  now += 5000;
+  await report([older, newest]); // One indistinguishable row disappeared and the newest row moved.
+  now += 5000;
+  await report([newest, older]);
+  assert.deepEqual(closes(), []);
+
+  now += 5000;
+  const disappearedAt = now;
+  await report([older]);
+  await waitFor(() => closes().length === 2);
+  const expectedGroup = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("close|123|08/12/2026|EURCAD"));
+  const groupId = Array.from(new Uint8Array(expectedGroup).slice(0, 14), value => value.toString(16).padStart(2, "0")).join("");
+  assert.deepEqual(closes().map(row => row.slice(0, 3)), [["X", orderId, String(disappearedAt)], ["G", groupId, String(disappearedAt)]]);
+  assert.ok(closes().every(row => Number(row[3]) === disappearedAt + 315_000), "the close survives the next five-minute receiver check");
+
+  now += 5000;
+  await report([newest, older]);
+  await waitFor(() => closes().length === 0);
+  now += 5000;
+  const previousAt = now - 5000;
+  await report([], previousAt);
+  assert.deepEqual(closes(), [], "a repeated source timestamp cannot authorize a close");
+  now += 5000;
+  await report([], now, false);
+  now += 5000;
+  await report([]);
+  assert.deepEqual(closes(), [], "losing continuity cannot authorize a close");
+});

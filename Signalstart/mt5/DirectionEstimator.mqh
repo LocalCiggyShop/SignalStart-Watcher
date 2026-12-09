@@ -1,71 +1,85 @@
 #ifndef SIGNALSTART_DIRECTION_ESTIMATOR
 #define SIGNALSTART_DIRECTION_ESTIMATOR
-// This estimates exposure, not a verified provider order direction.
-class DirectionEstimator
-{
-private:
-   bool have_sample;
-   double previous_pl, previous_price;
-   long previous_at;
-   int direction, votes;
-public:
-   void Reset() { have_sample=false; direction=0; votes=0; previous_at=0; }
-   int Votes() { return votes; }
-   int Observe(const double pl, const double price, const long at,
-               const double min_pl, const double min_price, const int max_gap_seconds,
-               const int required_votes)
-   {
-      if(!have_sample || at-previous_at>(long)max_gap_seconds*1000)
-      {
-         Reset(); have_sample=true; previous_pl=pl; previous_price=price; previous_at=at;
-         return 0;
-      }
-      if(at<=previous_at) return 0;
-      const double pl_move=pl-previous_pl;
-      if(MathAbs(pl_move)+min_pl*0.00000001<min_pl) return 0;
-      const double price_move=price-previous_price;
-      previous_pl=pl; previous_price=price; previous_at=at;
-      if(MathAbs(price_move)+min_price*0.00000001<min_price) { direction=0; votes=0; return 0; }
-      const int candidate=((pl_move>0)==(price_move>0)) ? 1 : -1;
-      votes=(candidate==direction) ? votes+1 : 1;
-      direction=candidate;
-      return votes>=required_votes ? direction : 0;
-   }
-};
+enum PaperDirectionEvent { PAPER_NONE, PAPER_OPENED, PAPER_ESTIMATED, PAPER_PANEL_DIRECTION, PAPER_CLOSED, PAPER_INTERRUPTED };
+const long DirectionSampleFreshMs=30000;
 
-enum PaperDirectionEvent { PAPER_NONE, PAPER_OPENED, PAPER_ESTIMATED, PAPER_CLOSED, PAPER_INTERRUPTED };
+int DirectionFromMoves(const double previous_pl,const double pl,const double previous_price,const double price)
+{
+   const double pl_move=pl-previous_pl,price_move=price-previous_price;
+   if(!(previous_price>0 && price>0) || pl_move==0 || price_move==0) return 0;
+   return (pl_move>0)==(price_move>0) ? 1 : -1;
+}
+
+int DirectionFromAgreement(const int previous_comparison,const int comparison)
+{
+   return previous_comparison==comparison ? comparison : 0;
+}
+
+bool PanelBiasMatchesOpening(const int panel_count,const int opening_count,
+                             const long panel_at,const long opening_at,const int previous_count=-1)
+{
+   const int required=previous_count>=0 ? previous_count : opening_count-1;
+   return panel_count>0 && panel_count==required && opening_count>panel_count && panel_at>0 && panel_at<opening_at;
+}
+
+bool PanelOpeningMatchesObservation(const int opening_count,const int observed_count,
+                                    const long observed_at,const long last_source_at)
+{
+   return opening_count>0 && opening_count==observed_count && observed_at>0 && observed_at<=last_source_at;
+}
+
+bool PanelDirectionRestartAllowed(const int interval_seconds,const long detached_at,const long attached_at)
+{
+   const long window=(long)(interval_seconds/120)*60000;
+   return window>0 && detached_at>0 && attached_at>=detached_at && attached_at-detached_at<=window;
+}
 
 class PaperDirectionCycle
 {
 private:
-   bool armed;
-   long last_source, opened, estimated, confirmed;
-   int direction, candidate, votes, price_moves;
-   double previous_pl, previous_bid, previous_ask;
-
-   void ClearVotes()
-   {
-      candidate=0; votes=0; price_moves=0;
-      direction=0; estimated=0; confirmed=0;
-      previous_pl=0; previous_bid=0; previous_ask=0;
-   }
+   bool armed,polled;
+   long last_source,opened,confirmed,follow_up_ms;
+   int direction,opening_count,previous_comparison;
+   double previous_pl,previous_price;
 
 public:
-   void Reset() { armed=false; last_source=0; opened=0; estimated=0; direction=0; ClearVotes(); }
+   void Reset()
+   {
+      armed=false; polled=false; last_source=0; opened=0; confirmed=0; direction=0; opening_count=1;
+      previous_pl=0; previous_price=0; previous_comparison=0; follow_up_ms=0;
+   }
+   void ArmObservedOpening(const int count,const long window_ms)
+   {
+      Reset();
+      opening_count=count;
+      follow_up_ms=window_ms;
+      armed=true;
+      polled=true;
+   }
    long OpenedAt() { return opened; }
-   long EstimatedAt() { return estimated; }
    long ConfirmedAt() { return confirmed; }
    long LastSourceAt() { return last_source; }
+   int OpeningCount() { return opened>0 ? opening_count : 0; }
    int Direction() { return direction; }
-   int Votes() { return votes; }
    bool Armed() { return armed; }
+   bool UsedPanelDirection() { return opened>0 && confirmed==opened; }
+   bool PolledOpening() { return polled && opened>0; }
+   bool PendingPolledOpening(const long now)
+   {
+      return PolledOpening() && direction==0 && now-opened<=follow_up_ms;
+   }
+   double LastPrice() { return previous_price; }
+   double LastPL() { return previous_pl; }
 
    PaperDirectionEvent Observe(const int count,const long source_at,const bool same_position,
-                              const double pl,const double bid,const double ask,const double tick_size)
+                              const double pl,const double price,const bool comparison_fresh=true,const int panel_side=0)
    {
       const bool was_open=opened>0;
-      const bool gap=last_source>0 && source_at-last_source>30000;
-      if(source_at<=0 || count<0 || count>1 || gap || (was_open && count==1 && !same_position))
+      const bool gap=last_source>0 && source_at-last_source>DirectionSampleFreshMs;
+      const bool fresh_poll=PendingPolledOpening(source_at) && count==opening_count && same_position;
+      const bool expired_poll=polled && was_open && direction==0 && source_at-opened>follow_up_ms;
+      if(source_at<=0 || count<0 || count>opening_count || (gap && !fresh_poll) || expired_poll ||
+         (was_open && count>0 && (count!=opening_count || !same_position)))
       {
          Reset();
          if(count==0 && source_at>0 && MathAbs(pl)<0.005) { armed=true; last_source=source_at; }
@@ -81,37 +95,34 @@ public:
       }
       last_source=source_at;
       if(!armed) return PAPER_NONE;
-      if(!was_open) opened=source_at;
-      if(bid<=0 || ask<bid || tick_size<=0)
+      if(!was_open)
       {
-         ClearVotes();
-         return was_open ? PAPER_NONE : PAPER_OPENED;
-      }
-      if(previous_bid>0)
-      {
-         const double bid_move=bid-previous_bid,ask_move=ask-previous_ask;
-         const double pl_move=pl-previous_pl;
-         const double minimum=3*tick_size;
-         const bool up=bid_move>=minimum && ask_move>=minimum;
-         const bool down=bid_move<=-minimum && ask_move<=-minimum;
-         if(!up && !down) return PAPER_NONE;
-         if(MathAbs(pl_move)<0.01999999) return PAPER_NONE;
-         const int vote=((pl_move>0)==up) ? 1 : -1;
-         if(vote!=candidate)
-         { votes=0; price_moves=0; direction=0; estimated=0; confirmed=0; candidate=vote; }
-         votes++;
-         price_moves|=up ? 1 : 2;
-         if(votes>=3 && price_moves==3)
+         opened=source_at;
+         if(comparison_fresh && (panel_side==1 || panel_side==-1))
          {
-            const bool new_estimate=direction==0;
-            direction=vote;
+            direction=panel_side;
             confirmed=source_at;
-            if(new_estimate) estimated=source_at;
-            previous_pl=pl; previous_bid=bid; previous_ask=ask;
-            return new_estimate ? PAPER_ESTIMATED : PAPER_NONE;
+            return PAPER_PANEL_DIRECTION;
          }
       }
-      previous_pl=pl; previous_bid=bid; previous_ask=ask;
+      if(direction==0)
+      {
+         if(polled && (gap || !comparison_fresh))
+         {
+            previous_price=0;
+            previous_comparison=0;
+         }
+         // A repeated page value confirms the trade is still open but adds no P/L movement.
+         if(polled && comparison_fresh && previous_price>0 && pl==previous_pl) return PAPER_NONE;
+         const int comparison=comparison_fresh ? DirectionFromMoves(previous_pl,pl,previous_price,price) : 0;
+         direction=DirectionFromAgreement(previous_comparison,comparison);
+         previous_pl=pl; previous_price=polled && !comparison_fresh ? 0 : price; previous_comparison=comparison;
+         if(direction!=0)
+         {
+            confirmed=source_at;
+            return PAPER_ESTIMATED;
+         }
+      }
       return was_open ? PAPER_NONE : PAPER_OPENED;
    }
 };

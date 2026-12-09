@@ -7,7 +7,7 @@ export const STORAGE_KEYS = {
 
 export const DEFAULT_SETTINGS = {
   pollMinutes: 5,
-  changePercent: 0,
+  maxPreviousTradeCountAgeMinutes: 10,
   alertOnLeaveZero: true,
   alertOnAnyChange: true,
   alertOnOpenTrades: true,
@@ -22,6 +22,12 @@ export const POLL_MINUTES_OPTIONS = [5, 15, 30, 60];
 export function pollMinutesFromSettings(settings) {
   const minutes = Number(settings?.pollMinutes);
   return POLL_MINUTES_OPTIONS.includes(minutes) ? minutes : 5;
+}
+
+export function previousTradeCountAgeMinutes(value) {
+  const minutes = Number(value);
+  const minimum = DEFAULT_SETTINGS.maxPreviousTradeCountAgeMinutes;
+  return Number.isSafeInteger(minutes * 60_000) && Number.isInteger(minutes) ? Math.max(minimum, minutes) : minimum;
 }
 
 const ANALYSIS_RE =
@@ -100,7 +106,7 @@ function extractLabeledValue(html, label) {
   };
 }
 
-function tradeTableFromHtml(html, id) {
+function tradeTableFromHtml(html, id, includeLocked = false) {
   const pattern = new RegExp(`<table\\b[^>]*\\sid\\s*=\\s*["']${id}["'][^>]*>([\\s\\S]*?)<\\/table>`, "i");
   const table = html.match(pattern)?.[1];
   const head = table?.match(/<thead\b[^>]*>([\s\S]*?)<\/thead>/i)?.[1];
@@ -109,13 +115,16 @@ function tradeTableFromHtml(html, id) {
 
   const cellText = ([, content]) => decodeHtmlEntities(content.replace(/<[^>]+>/g, ""));
   const headers = Array.from(head.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi), cellText);
-  const rows = Array.from(body.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi), ([, row]) =>
-    Array.from(row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi), cellText)
-  );
-  return { headers, rows };
+  const rows = Array.from(body.matchAll(/<tr\b([^>]*)>([\s\S]*?)<\/tr>/gi), ([, attributes, row]) => ({
+    ticket: attributes.match(/\bdata-trade-id=["']([A-Za-z0-9_-]+)["']/i)?.[1],
+    cells: Array.from(row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi), match =>
+      includeLocked && /<[^>]+(?:\bfa-lock\b|\bglyphicon-lock\b|data-content=["'][^"']*subscription)/i.test(match[1])
+        ? null : cellText(match))
+  }));
+  return { headers, rows: rows.map(row => row.cells), copyRows: rows.filter(row => row.cells.length > 1) };
 }
 
-export function parseStatsFromHtml(html) {
+export function parseStatsFromHtml(html, { includeCopyRows = false } = {}) {
   if (!html) return null;
   const floating = extractLabeledValue(html, "Floating\\s*PL");
   const tradesLabel = html.match(/<(a|button|div)\b[^>]*\s(?:href|data-target|aria-controls)\s*=\s*["']#?openTradesListData["'][^>]*>([\s\S]*?)<\/\1>/i)?.[2];
@@ -131,7 +140,7 @@ export function parseStatsFromHtml(html) {
   let name = nameMatch ? decodeHtmlEntities(nameMatch[1]).trim() : "";
   name = name.replace(/\s*Forex Signals\s*$/i, "").trim();
   const reader = globalThis.SignalStartTradeReader;
-  const openTable = openTrades > 0 ? tradeTableFromHtml(html, "openTradesTable") : { headers: [], rows: [] };
+  const openTable = openTrades > 0 ? tradeTableFromHtml(html, "openTradesTable", includeCopyRows) : { headers: [], rows: [] };
   const history = tradeTableFromHtml(html, "historyTable");
 
   return {
@@ -140,6 +149,7 @@ export function parseStatsFromHtml(html) {
     openTrades,
     ...reader.openTradeDetailsFromRows(openTable.headers, openTable.rows, openTrades),
     latestClosedTrade: reader.latestClosedTradeFromRows(history.headers, history.rows),
+    ...(includeCopyRows && { copyRows: reader.copyRowsFromCells(openTable.headers, openTable.copyRows || [], openTrades) }),
     freshness: freshnessMatch ? decodeHtmlEntities(freshnessMatch[1]).trim() : null,
     name: name || null
   };
@@ -250,11 +260,6 @@ function evaluateFloatingAlert(previous, next, settings) {
   const plChanged = !valuesEqual(previous.floatingValue, next.floatingValue);
   const pct = percentChange(previous.floatingValue, next.floatingValue);
   const pctText = formatPercent(pct);
-  const threshold = Number(settings.changePercent);
-  const meetsPercent =
-    !Number.isFinite(threshold) || threshold <= 0
-      ? plChanged
-      : pct != null && Math.abs(pct) >= threshold;
   const changeSuffix = pctText ? ` (${pctText} since last check)` : "";
   const drawdownAmount = Number(settings.drawdownAmount);
   if (
@@ -288,7 +293,7 @@ function evaluateFloatingAlert(previous, next, settings) {
     };
   }
 
-  if (plChanged && settings.alertOnAnyChange && meetsPercent) {
+  if (plChanged && settings.alertOnAnyChange) {
     return {
       shouldAlert: true,
       kind: nextZero ? "returned-zero" : "changed",
@@ -397,7 +402,7 @@ export async function searchSignals(query) {
   );
 }
 
-export async function fetchSignalStats(url, { signal } = {}) {
+export async function fetchSignalStats(url, { signal, includeCopyRows = false, includeHistory = true } = {}) {
   const parsed = parseAnalysisUrl(url);
   if (!parsed) {
     throw new Error("Invalid SignalStart analysis URL");
@@ -412,11 +417,11 @@ export async function fetchSignalStats(url, { signal } = {}) {
     throw new Error(`Could not load signal page (${response.status})`);
   }
   const html = await response.text();
-  const stats = parseStatsFromHtml(html);
+  const stats = parseStatsFromHtml(html, { includeCopyRows });
   if (!stats) {
     throw new Error("Could not find Floating P/L or Open Trades on that page");
   }
-  if (!stats.latestClosedTrade && !stats.openTradeSymbols?.length) {
+  if (includeHistory && !stats.latestClosedTrade && !stats.openTradeSymbols?.length) {
     const pager = html.match(/<input\b[^>]*\bid\s*=\s*["']pageNumInputhistoryListData["'][^>]*>/i)?.[0] || "";
     const pagination = decodeHtmlEntities(pager).match(/\bpt=4&sb=28&st=2&ts=(\d+)&id=(\d+)\b/);
     const total = pagination?.[2] === parsed.id ? Number(pagination[1]) : 0;

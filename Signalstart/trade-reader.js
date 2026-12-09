@@ -128,20 +128,22 @@ globalThis.SignalStartTradeReader = (() => {
     if (!Number.isSafeInteger(count) || count < 0 || count > 100) return null;
     const table = doc.getElementById("openTradesListData")?.querySelector("#openTradesTable");
     if (!table) return count === 0 ? [] : null;
-    const headers = [...table.querySelectorAll("thead th")].map(
-      cell => text(cell.textContent).toLowerCase().replace(/[^a-z0-9]/g, "")
-    );
+    const headers = [...table.querySelectorAll("thead th")].map(cell => cell.textContent);
     const rows = [...table.querySelectorAll("tbody tr")].filter(row => row.querySelectorAll("td").length > 1);
-    if (rows.length !== count) return null;
+    return copyRowsFromCells(headers, rows.map(row => ({
+      cells: [...row.querySelectorAll("td")].map(cell =>
+        cell.querySelector(".fa-lock, .glyphicon-lock, [data-content*='subscription']") ? null : text(cell.textContent)),
+      ticket: row.getAttribute?.("data-trade-id")
+    })), count);
+  }
+
+  function copyRowsFromCells(headers, rows, count) {
+    if (!Number.isSafeInteger(count) || count < 0 || count > 100 || rows.length !== count) return null;
+    const columns = headers.map(header => text(header).toLowerCase().replace(/[^a-z0-9]/g, ""));
     return rows.map(row => {
-      const cells = [...row.querySelectorAll("td")];
-      function cell(...names) {
-        const element = cells[headers.findIndex(header => names.includes(header))];
-        return element && !element.querySelector(".fa-lock, .glyphicon-lock, [data-content*='subscription']")
-          ? text(element.textContent) : null;
-      }
+      const cell = (...names) => row.cells[columns.findIndex(header => names.includes(header))] ?? null;
       const symbol = cell("symbol"), opened = cell("opendate", "opentime");
-      const ticket = cell("ticket", "tradeid", "positionid") || row.getAttribute?.("data-trade-id");
+      const ticket = cell("ticket", "tradeid", "positionid") || row.ticket;
       const side = /^buy$/i.test(cell("action", "type") || "") ? 1
         : /^sell$/i.test(cell("action", "type") || "") ? -1 : 0;
       const openPrice = number(cell("openprice"));
@@ -164,14 +166,20 @@ globalThis.SignalStartTradeReader = (() => {
       return Number.isFinite(at) && at <= now ? { at, age: null } : null;
     }
     const ageText = text(caption?.textContent);
+    const minutes = ageText.match(/^(a|\d+)\s+minutes?\s+ago$/i);
+    if (minutes) {
+      const age = (minutes[1].toLowerCase() === "a" ? 1 : Number(minutes[1])) * 60;
+      if (age < 60 || !Number.isSafeInteger(age)) return null;
+      return { age, at: Math.min(now - age * 1000, previous?.at ?? now) };
+    }
     const seconds = ageText.match(/^(\d{1,2})\s+seconds?\s+ago$/i);
     if (!seconds && !/^(?:just now|a second ago)$/i.test(ageText)) return null;
     const age = seconds ? Number(seconds[1]) + 1 : 2;
     // A frozen age label or an age counter ticking upwards is not a provider update.
-    const at = previous?.age != null && age >= previous.age ? previous.at : now - age * 1000;
+    const at = previous?.age != null && age >= previous.age ? Math.min(previous.at, now - age * 1000) : now - age * 1000;
     return { at, age };
   }
 
   return Object.freeze({ read, validate, validSymbol, openTradeCount, readOpenTradeDetails, openTradeDetailsFromRows,
-    validateOpenTradeKeys, validateOpenTradeSymbols, latestClosedTradeFromRows, readCopyRows, sourceSample });
+    validateOpenTradeKeys, validateOpenTradeSymbols, latestClosedTradeFromRows, readCopyRows, copyRowsFromCells, sourceSample });
 })();

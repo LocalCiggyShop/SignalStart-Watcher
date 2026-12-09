@@ -1,16 +1,18 @@
 import { sourceTradeSymbols } from "./trade-copy.js";
 
 export const MT5_DEFAULT_FOLDER = "SignalStart MT5";
-export const MT5_MAX_MINUTES = 60;
 export const MT5_DELIVERY_GRACE_MS = 15_000;
 export const MT5_SOURCE_LEASE_MS = 30_000;
 const permission = { mode: "readwrite" };
 const orderId = /^[a-f0-9]{28}$/;
 const uuid = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
+const writerIdPattern = new RegExp(`^${uuid}$`, "i");
 const claimPattern = new RegExp(`^writer-${uuid}\\.claim$`, "i");
 const resultsLimit = 256_000;
 const receiverAttemptsOnConnect = 6;
 const receiverRetryMs = 1000;
+const legacyEstimateFollowUpMs = 270_000;
+const maxEstimateFollowUpSeconds = 3600;
 const temporaryFileErrors = new Set(["NotAllowedError", "NotReadableError", "NoModificationAllowedError",
   "AbortError", "InvalidStateError", "UnknownError"]);
 
@@ -22,11 +24,6 @@ export function mt5Available(manifest) {
 export function mt5SignalIds(connection) {
   const ids = Array.isArray(connection?.signalIds) ? connection.signalIds : [connection?.signalId];
   return ids.filter(id => typeof id === "string" && /^\d{1,19}$/.test(id));
-}
-
-export function mt5CheckMinutes(connection) {
-  const minutes = connection?.checkMinutes ?? Math.ceil(Number(connection?.checkSeconds) / 60);
-  return Number.isInteger(minutes) && minutes >= 1 && minutes <= MT5_MAX_MINUTES ? minutes : 1;
 }
 
 function useFolderStore(mode, action) {
@@ -127,16 +124,26 @@ async function verifyMt5Folder(folder, attempts = 1) {
   throw new Error(`MT5 has not written receiver.tsv in ${folder.name}. Attach the EA, press Refresh in MT5, and check that you chose its linked folder.`);
 }
 
-function installationId() {
-  return useFolderStore("readwrite", store => {
+async function installationId(connectedWriter) {
+  const { mt5WriterId } = await chrome.storage.local.get("mt5WriterId");
+  const savedWriter = typeof mt5WriterId === "string" && writerIdPattern.test(mt5WriterId) ? mt5WriterId : undefined;
+  if (connectedWriter && savedWriter && connectedWriter !== savedWriter) {
+    throw new Error("The saved trade folder belongs to a different browser installation. Choose the intended folder again.");
+  }
+  const writer = await useFolderStore("readwrite", store => {
     const request = store.get("writerId");
-    let writer;
+    let id;
     request.onsuccess = () => {
-      writer = request.result ?? crypto.randomUUID();
-      if (!request.result) store.put(writer, "writerId");
+      const previous = request.result;
+      const legacyWriter = typeof previous === "string" && writerIdPattern.test(previous) ? previous : undefined;
+      id = connectedWriter ?? savedWriter ?? legacyWriter ?? crypto.randomUUID();
+      if (id !== previous) store.put(id, "writerId");
     };
-    return () => writer;
+    return () => id;
   });
+  // The handle requires IndexedDB. Keep its ownership ID in extension storage too.
+  if (mt5WriterId !== writer) await chrome.storage.local.set({ mt5WriterId: writer });
+  return writer;
 }
 
 async function fileIfPresent(folder, name) {
@@ -163,7 +170,7 @@ async function verifyWriter({ folder, writer }, allowClaim) {
   if (!owners.length) {
     if (!allowClaim) throw new Error("The folder ownership marker is missing. Choose the MT5 trade folder again.");
     if (await fileIfPresent(folder, `snapshot-${writer}.tsv`) || await fileIfPresent(folder, `direction-${writer}.tsv`) ||
-        await fileIfPresent(folder, `signals-${writer}.tsv`)) {
+        await fileIfPresent(folder, `signals-${writer}.tsv`) || await fileIfPresent(folder, `schedule-${writer}.tsv`)) {
       throw new Error("A SignalStart file already exists without its ownership marker. Preserve it and follow the transfer instructions.");
     }
     // Different installations create different entries, then scan again before writing.
@@ -241,8 +248,8 @@ const clean = (value, limit = 300) =>
   String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, limit) || "-";
 
 function snapshot(state) {
-  const { signal, checkMinutes, orders, alerts, notificationsEnabled } = state;
-  const rows = [["C", checkMinutes]];
+  const { signal, pollMinutes, orders, alerts, notificationsEnabled } = state;
+  const rows = [["C", pollMinutes]];
   if (signal) {
     rows.push(["S", signal.id, clean(signal.name), signal.floatingValue, clean(signal.floatingDisplay),
       Number.isInteger(signal.openTrades) ? signal.openTrades : -1, Math.trunc(signal.sampleAt || 0),
@@ -253,7 +260,7 @@ function snapshot(state) {
   }
   for (const order of orders) {
     rows.push(["O", order.id, order.at, order.signalId, clean(order.symbol, 40), order.side, order.lots,
-      order.sl, order.tp, clean(order.signalName, 100), order.tradeIndex ?? 0, order.activeUntil]);
+      order.sl, order.tp, clean(order.signalName, 100), order.symbolTradeIndex ?? 0, order.activeUntil]);
   }
   return { header: [signal ? 1 : 0, notificationsEnabled ? 1 : 0], body: rows.map(row => row.join("\t")).join("\r\n") };
 }
@@ -288,8 +295,12 @@ export function parseMt5Results(text, account, server) {
 export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnapshot, readFolder = readMt5Folder }) {
   let folderSettings;
   let lastSnapshot;
-  let lastDirectionFeed;
+  const lastDirectionFeeds = new Map();
   let lastSignalFeed;
+  let lastPanelDirectionFeed;
+  let lastCloseFeed;
+  let lastTradeIndexFeed;
+  let lastScheduleFeed;
   let lastStatus;
   let queue = Promise.resolve();
   let publishing;
@@ -311,6 +322,24 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
     }
   }
 
+  async function estimateFollowUpMs({ selectionId, account, server }) {
+    const selection = folderSettings ?? await readFolder();
+    if (!selection || selection.id !== selectionId || selection.account !== account || selection.server !== server)
+      throw new Error("The MT5 trade folder changed. Check the connection.");
+    let settings;
+    try {
+      settings = await readText(selection.folder, "receiver-estimates.tsv", 1024);
+    } catch (error) {
+      if (error.name === "NotFoundError") return legacyEstimateFollowUpMs;
+      throw error;
+    }
+    const identity = `SSE1\t${account}\t${server}\t`;
+    const value = settings.startsWith(identity) ? settings.slice(identity.length).match(/^(0|[1-9]\d{0,3})(?:\r?\n)?$/) : null;
+    if (!value || Number(value[1]) > maxEstimateFollowUpSeconds)
+      throw new Error("Could not validate the direction follow-up window from MT5.");
+    return Number(value[1]) * 1000;
+  }
+
   function selectFolder(id, onSelected) {
     return enqueue(async () => {
       try {
@@ -323,16 +352,20 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
         await readResults(selection);
         await verifySnapshot(await fileIfPresent(selection.folder, "snapshot.tsv"), selection.account, selection.server);
         await verifyWriter(selection, true);
-        const { checkMinutes } = await readState(selection);
-        const state = { checkMinutes, alerts: [], orders: [] };
+        const { pollMinutes } = await readState(selection);
+        const state = { pollMinutes, alerts: [], orders: [] };
         await writeMt5Snapshot(selection, state, snapshot(state));
         // Disarm and reset the preference before committing the new handle.
         await onSelected();
         await commitMt5Folder(selection);
         folderSettings = selection;
         lastSnapshot = undefined;
-        lastDirectionFeed = undefined;
+        lastDirectionFeeds.clear();
         lastSignalFeed = undefined;
+        lastPanelDirectionFeed = undefined;
+        lastCloseFeed = undefined;
+        lastTradeIndexFeed = undefined;
+        lastScheduleFeed = undefined;
       } catch (error) {
         await discardMt5FolderSelection(id).catch(console.warn);
         throw error;
@@ -359,15 +392,26 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
         if (refresh) {
           folderSettings = undefined;
           lastSnapshot = undefined;
-          lastDirectionFeed = undefined;
+          lastDirectionFeeds.clear();
           lastSignalFeed = undefined;
+          lastPanelDirectionFeed = undefined;
+          lastCloseFeed = undefined;
+          lastTradeIndexFeed = undefined;
+          lastScheduleFeed = undefined;
           refresh = false;
         }
         try {
-          if (folderSettings === undefined) folderSettings = await readFolder() || null;
+          if (folderSettings === undefined) {
+            const saved = await readFolder();
+            if (saved?.writer) await installationId(saved.writer);
+            folderSettings = saved || null;
+          }
           if (!folderSettings) {
             const status = await readStatus();
-            result = status?.folderCleared ? status : { state: "setup" };
+            result = status?.folderCleared ? status : status?.folder ? {
+              state: "setup", folder: status.folder,
+              error: `The browser lost the saved MT5 folder selection. Choose ${status.folder} again to reconnect.`
+            } : { state: "setup" };
             await setStatus(result).catch(console.warn);
             continue;
           }
@@ -399,25 +443,42 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
             await writeMt5Snapshot(folderSettings, state, frame);
             lastSnapshot = signature;
           }
-          const feed = state.directionFeed || { signalId: "", samples: [] };
-          const body = feed.samples.map(sample =>
-            `${sample.at}\t${sample.sourceAt}\t${sample.count}\t${sample.pl.toFixed(6)}\t${sample.key}\t${sample.symbol}\t${sample.tradeIndex ?? 0}\r\n`).join("");
-          const directionSignature = `${feed.signalId}\r\n${body}`;
-          if (directionSignature !== lastDirectionFeed) {
-            try {
-              await writeOwnedFeed(folderSettings, "direction", "SSD1", [feed.samples.length, feed.signalId || "-"], body, !!feed.signalId);
-              lastDirectionFeed = directionSignature;
-            } catch (error) {
-              if (error.name === "NotAllowedError") throw error;
-              console.warn("Could not publish MT5 direction samples", error);
+          const closes = state.closes || [];
+          const closeBody = closes.map(close =>
+            `${close.group ? "G" : "X"}\t${close.id}\t${close.at}\t${close.activeUntil}\r\n`).join("");
+          if (closeBody !== lastCloseFeed) {
+            await writeOwnedFeed(folderSettings, "closes", "SSC1", [closes.length], closeBody, closes.length > 0);
+            lastCloseFeed = closeBody;
+          }
+          const feeds = new Map((state.directionFeeds || []).map(feed => [feed.signalId, feed.samples]));
+          for (const signalId of new Set([...lastDirectionFeeds.keys(), ...feeds.keys()])) {
+            const samples = feeds.get(signalId) || [];
+            // Samples are immutable and chronological. Both ends identify the retained window.
+            const signature = [samples.length, samples[0]?.at, samples.at(-1)?.at].join("|");
+            if (signature !== lastDirectionFeeds.get(signalId)) {
+              const body = samples.map(sample =>
+                `${sample.at}\t${sample.sourceAt}\t${sample.count}\t${sample.pl.toFixed(6)}\t${sample.key}\t${sample.symbol}\t${sample.tradeIndex ?? 0}${sample.polledOpening ? "\t1" : ""}${sample.batch ? `\t${sample.batch}` : ""}\r\n`).join("");
+              await writeOwnedFeed(folderSettings, `direction-${signalId}`, "SSD1", [samples.length, signalId], body, samples.length > 0);
             }
+            if (feeds.has(signalId)) lastDirectionFeeds.set(signalId, signature);
+            else lastDirectionFeeds.delete(signalId);
           }
           const signals = state.panelSignals || [];
+          const tradeIndexRows = [];
           const signalBody = signals.map(signal => {
-            const symbols = sourceTradeSymbols(signal).join("|");
+            const openSymbols = sourceTradeSymbols(signal);
             const candidate = signal.latestClosedTrade?.symbol;
             const history = globalThis.SignalStartTradeReader.validSymbol(candidate) ? candidate : "";
-            const sourceSymbols = symbols || (history ? `H:${history}` : "-");
+            const sourceSymbols = openSymbols.join("|") || (history ? `H:${history}` : "-");
+            let best = 0, bestSymbol = "";
+            for (const symbol of openSymbols.length ? openSymbols : history ? [history] : []) {
+              const index = signal.symbolTradeNumbers?.[symbol.toUpperCase()];
+              if (Number.isSafeInteger(index) && index > best) {
+                best = index;
+                bestSymbol = symbol;
+              }
+            }
+            if (bestSymbol) tradeIndexRows.push(`${signal.id}\t${bestSymbol}\t${best}\r\n`);
             return [
               signal.id, clean(signal.name, 100),
               Number.isFinite(signal.floatingValue) ? signal.floatingValue.toFixed(6) : "-",
@@ -434,6 +495,49 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
             } catch (error) {
               if (error.name === "NotAllowedError") throw error;
               console.warn("Could not publish MT5 signal rows", error);
+            }
+          }
+          const tradeIndexBody = tradeIndexRows.join("");
+          const tradeIndexSignature = `${signals.length > 0}\t${tradeIndexBody}`;
+          if (tradeIndexSignature !== lastTradeIndexFeed) {
+            try {
+              await writeOwnedFeed(folderSettings, "indices", "SSI1", [tradeIndexRows.length], tradeIndexBody, signals.length > 0);
+              lastTradeIndexFeed = tradeIndexSignature;
+            } catch (error) {
+              if (error.name === "NotAllowedError") throw error;
+              console.warn("Could not publish MT5 trade indices", error);
+            }
+          }
+          const panelDirections = signals.flatMap(signal => {
+            const sample = signal.panelDirection;
+            if (!signal.enabled || !sample || !signal.openTradeKeys ||
+                JSON.stringify(signal.openTradeKeys) !== JSON.stringify(sample.groups ?? [sample.group])) return [];
+            return [[signal.id, sample.symbol, sample.key, sample.at, sample.pl.toFixed(6)].join("\t") + "\r\n"];
+          });
+          const panelDirectionBody = panelDirections.join("");
+          if (panelDirectionBody !== lastPanelDirectionFeed) {
+            try {
+              await writeOwnedFeed(folderSettings, "panel-direction", "SSPD1", [panelDirections.length],
+                panelDirectionBody, panelDirections.length > 0);
+              lastPanelDirectionFeed = panelDirectionBody;
+            } catch (error) {
+              console.warn("Could not publish panel direction samples", error);
+            }
+          }
+          if (state.pollSchedule && lastSignalFeed === signalBody && lastTradeIndexFeed === tradeIndexSignature) {
+            const { minutes, dueAt, completedAt } = state.pollSchedule;
+            const scope = signals.map(signal => [signal.id, signal.enabled, signal.copying]);
+            // Signal transitions wake the receiver. Subsequent P/L samples use the EA's estimate timer.
+            const positions = [...feeds].map(([id, samples]) => {
+              const sample = samples.at(-1);
+              return [id, sample?.count, sample?.key, sample?.symbol, sample?.tradeIndex ?? 0];
+            });
+            const signature = JSON.stringify([minutes, dueAt, completedAt, state.pollMinutes, scope, positions, closeBody,
+              state.alerts.map(alert => alert.id), state.orders.map(order => [order.id, order.activeUntil])]);
+            if (signature !== lastScheduleFeed) {
+              // Commit this after the data it signals, so the EA can read the matching feeds immediately.
+              await writeOwnedFeed(folderSettings, "schedule", "SSP1", [minutes, dueAt], "", true);
+              lastScheduleFeed = signature;
             }
           }
           result = { state: "ready", folder: folder.name, selectionId: folderSettings.id, armId, account, server };
@@ -481,5 +585,5 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
     return publishing;
   }
 
-  return { publish, selectFolder, resume() { refresh = true; return publish(); } };
+  return { publish, selectFolder, estimateFollowUpMs, resume() { refresh = true; return publish(); } };
 }

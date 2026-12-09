@@ -134,7 +134,13 @@ test("the extension-selected tab forwards complete direction observations with c
   context.after(() => intervals.forEach(clearInterval));
   const caption = { querySelector: () => ({ getAttribute: () => new Date(sourceAt).toISOString() }) };
   const count = { isConnected: true, get textContent() { return `Open Trades (${paperCount})`; } };
-  context.mock.method(document, "querySelector", selector => selector === ".caption-helper" ? caption : count);
+  const description = { textContent: "Rank #13, RoboForex, $45.00/Month", querySelector: () => null };
+  const getElement = document.getElementById.bind(document);
+  context.mock.method(document, "getElementById", id => id === "advanceStatisticsTabs" ? {
+    closest: () => ({ querySelector: selector =>
+      selector === ":scope > .portlet-title .caption.pull-right .caption-helper" ? caption : null })
+  } : getElement(id));
+  context.mock.method(document, "querySelector", selector => selector === ".caption-helper" ? description : count);
   context.mock.method(tradeTable, "querySelectorAll", selector => {
     if (selector === "thead th") return [{ textContent: "Open Date" }, { textContent: "Symbol" }];
     return paperCount === 1 ? [{ querySelectorAll: () => ["07/12/2026", "EURUSD"].map(
@@ -142,7 +148,7 @@ test("the extension-selected tab forwards complete direction observations with c
   });
   context.mock.method(chrome.runtime, "sendMessage", (message, respond) => {
     if (message.type === "GET_STATE") respond({
-      mt5DirectionSignalId: "423987", mt5Connection: { signalIds: ["423987"], copyTrades: false },
+      mt5DirectionSignalIds: ["123", "423987"], mt5Connection: { signalIds: ["423987"], copyTrades: false },
       signals: { "423987": { enabled: true } }
     });
     else {

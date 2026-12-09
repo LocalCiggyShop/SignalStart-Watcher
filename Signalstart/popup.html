@@ -128,9 +128,11 @@
               </select>
             </label>
             <label class="select-row">
-              Minimum P/L change (%)
-              <input id="changePercent" type="number" min="0" step="0.1" value="0" />
+              Maximum Age of Previous Trade Count (minutes)
+              <input id="maxPreviousTradeCountAgeMinutes" type="number" min="10" step="1" value="10"
+                aria-describedby="previousTradeCountAgeHint" />
             </label>
+            <p id="previousTradeCountAgeHint" class="hint">Applies to estimated copies. Longer background intervals use at least one full interval plus 15 seconds.</p>
           </div>
         </details>
         <p id="settingsStatus" class="hint error" role="status"></p>
@@ -151,10 +153,6 @@
             <div id="mt5SignalChoices"></div>
             <p id="mt5NoSignals" class="hint">Watch a signal to select it here.</p>
           </fieldset>
-          <label class="select-row">
-            Receiver check (minutes)
-            <input id="mt5CheckMinutes" type="number" min="1" max="60" step="1" value="1" disabled />
-          </label>
           <label class="rule">
             <span>Copy new trades to MT5</span>
             <input id="mt5CopyTrades" type="checkbox" role="switch" disabled />
@@ -163,6 +161,7 @@
         <p id="mt5Status" class="hint" role="status"></p>
         <button id="mt5RestoreFolderAccess" type="button" class="mt5-restore-access hidden" aria-describedby="mt5Status mt5Feedback" disabled>Restore folder access</button>
         <ul id="mt5CopyStatus" class="signals" aria-label="Signal copying status" aria-live="polite"></ul>
+        <p id="mt5ResultsLoading" class="hint hidden" role="status">Loading MT5 trade results…</p>
         <ul id="mt5TradeResults" class="signals" aria-label="Recent MT5 trade results"></ul>
         <p id="mt5Feedback" class="hint" role="status"></p>
       </section>

@@ -15,27 +15,6 @@
 #undef long
 
 int main() {
-    DirectionEstimator estimate;
-    estimate.Reset();
-    assert(estimate.Observe(-10,100,1000,.01,.1,30,2)==0);
-    assert(estimate.Observe(-8,101,2000,.01,.1,30,2)==0);
-    assert(estimate.Observe(-7,102,3000,.01,.1,30,2)==1);
-    estimate.Reset();
-    assert(estimate.Observe(-10,100,1000,.01,.1,30,2)==0);
-    assert(estimate.Observe(-8,99,2000,.01,.1,30,2)==0);
-    assert(estimate.Observe(-7,98,3000,.01,.1,30,2)==-1);
-    // A conflicting direction starts a fresh confirmation sequence.
-    assert(estimate.Observe(-6,99,4000,.01,.1,30,2)==0);
-    assert(estimate.Votes()==1);
-    // A gap, tiny price move or non-increasing timestamp cannot confirm a trade.
-    assert(estimate.Observe(-5,100,35000,.01,.1,30,2)==0);
-    assert(estimate.Observe(-4,100.001,36000,.01,.1,30,2)==0);
-    assert(estimate.Observe(-3,101,35000,.01,.1,30,2)==0);
-    assert(estimate.Votes()==0);
-    estimate.Reset();
-    assert(estimate.Observe(.03,1.10000,1000,.01,.00002,30,1)==0);
-    assert(estimate.Observe(.04,1.10002,2000,.01,.00002,30,1)==1); // Decimal boundary tolerance.
-
     SignalCycle cycle; cycle.Reset();
     cycle.Observe(-10,1); assert(!cycle.CanEnter()); // Starting mid-trade isn't an entry.
     cycle.Observe(0,0); assert(!cycle.Active());
@@ -71,42 +50,84 @@ int main() {
     assert(MidpointTakeProfit(1,100,100.02,5,.01,.30)==0);
     assert(MidpointTakeProfit(-1,100,100.02,-5,.01,0)==0);
 
+    assert(DirectionFromMoves(-5,-2,1.25,1.26)==1);
+    assert(DirectionFromMoves(-5,-2,1.26,1.25)==-1);
+    assert(DirectionFromMoves(-2,-5,1.26,1.25)==1);
+    assert(DirectionFromMoves(-5,-2,1.25,1.25)==0);
+    assert(DirectionFromMoves(-5,-5,1.25,1.26)==0);
+    assert(DirectionFromMoves(-5,-2,0,1.26)==0);
+    assert(DirectionFromAgreement(0,1)==0);
+    assert(DirectionFromAgreement(1,0)==0);
+    assert(DirectionFromAgreement(1,-1)==0);
+    assert(DirectionFromAgreement(1,1)==1);
+    assert(DirectionFromAgreement(-1,-1)==-1);
     PaperDirectionCycle paper;
     paper.Reset();
-    assert(paper.Observe(1,5000,false,-4,100,100.02,.01)==PAPER_NONE);
+    assert(paper.Observe(1,5000,false,10,2000)==PAPER_NONE);
     assert(paper.OpenedAt()==0);
-    assert(paper.Observe(0,10000,false,0,0,0,.01)==PAPER_NONE);
-    assert(paper.Observe(1,15000,false,-4,100,100.02,.01)==PAPER_OPENED);
-    assert(paper.Observe(1,20000,true,-3,101,101.02,.01)==PAPER_NONE);
-    assert(paper.Observe(1,25000,true,-2,102,102.02,.01)==PAPER_NONE);
-    assert(paper.Observe(1,30000,true,-1,103,103.02,.01)==PAPER_NONE); // One-way market.
-    assert(paper.Observe(1,35000,true,-2,102,102.02,.01)==PAPER_ESTIMATED);
-    assert(paper.Direction()==1);
-    assert(paper.Observe(0,40000,false,0,0,0,.01)==PAPER_CLOSED);
+    assert(paper.Observe(0,10000,false,0,0)==PAPER_NONE);
+    assert(paper.Observe(1,15000,false,10,2000)==PAPER_OPENED);
+    assert(paper.LastPL()==10 && paper.LastPrice()==2000);
+    assert(paper.Observe(1,15000,true,11,2001)==PAPER_NONE); // Same provider update.
+    assert(paper.Observe(1,16000,true,11,2001)==PAPER_NONE);
+    assert(paper.Direction()==0 && paper.ConfirmedAt()==0);
+    assert(paper.Observe(1,17000,true,12,2002)==PAPER_ESTIMATED);
+    assert(paper.Direction()==1 && paper.ConfirmedAt()==17000);
+    assert(paper.Observe(1,17500,true,13,1999)==PAPER_NONE);
+    assert(paper.Direction()==1 && paper.ConfirmedAt()==17000); // One decision per opening.
+    assert(paper.Observe(0,18000,false,0,0)==PAPER_CLOSED);
     assert(paper.Armed() && paper.Direction()==0);
 
-    assert(paper.Observe(1,45000,false,-4,100,100.02,.01)==PAPER_OPENED);
-    assert(paper.Observe(1,50000,true,-5,101,101.02,.01)==PAPER_NONE);
-    assert(paper.Observe(1,55000,true,-6,102,102.02,.01)==PAPER_NONE);
-    assert(paper.Observe(1,60000,true,-5,101,101.02,.01)==PAPER_ESTIMATED);
-    assert(paper.Direction()==-1);
-    assert(paper.ConfirmedAt()==60000);
-    assert(paper.Observe(1,62500,true,-4,102,102.02,.01)==PAPER_NONE); // Contradictory evidence cancels eligibility.
-    assert(paper.Direction()==0 && paper.ConfirmedAt()==0);
-    assert(paper.Observe(2,65000,false,-4,100,100.02,.01)==PAPER_INTERRUPTED);
-    assert(paper.Observe(1,70000,false,-4,100,100.02,.01)==PAPER_NONE);
+    assert(paper.Observe(1,20000,false,10,2000)==PAPER_OPENED);
+    assert(paper.Observe(1,21000,true,10,2001)==PAPER_NONE); // Only price changed.
+    assert(paper.Observe(1,22000,true,11,2001)==PAPER_NONE); // Only P/L changed.
+    assert(paper.Observe(1,23000,true,12,2000)==PAPER_NONE);
+    assert(paper.Observe(1,24000,true,13,1999)==PAPER_ESTIMATED);
+    assert(paper.Direction()==-1 && paper.ConfirmedAt()==24000);
+    assert(paper.Observe(2,25000,false,13,2001)==PAPER_INTERRUPTED);
+    assert(paper.Observe(1,26000,false,13,2002)==PAPER_NONE);
     assert(paper.OpenedAt()==0 && paper.Direction()==0);
 
-    paper.Observe(0,75000,false,0,0,0,.01);
-    paper.Observe(1,80000,false,-4,100,100.02,.01);
-    assert(paper.Observe(1,85000,true,-3,101,100.02,.01)==PAPER_NONE); // Invalid alternate quote.
-    assert(paper.Votes()==0);
-    assert(paper.Observe(1,90000,true,-3,101,101.02,.01)==PAPER_NONE);
-    assert(paper.Observe(1,95000,false,-2,102,102.02,.01)==PAPER_INTERRUPTED);
+    paper.Observe(0,30000,false,0,0);
+    paper.Observe(1,31000,false,10,2000);
+    assert(paper.Observe(1,32000,true,11,0)==PAPER_NONE); // Missing quote invalidates the pair.
+    assert(paper.Observe(1,33000,true,12,2001)==PAPER_NONE);
+    assert(paper.Observe(1,34000,false,13,2002)==PAPER_INTERRUPTED); // Replacement trade.
     assert(!paper.Armed());
-    paper.Observe(0,100000,false,0,0,0,.01);
-    assert(paper.Observe(1,131000,false,-3,101,101.02,.01)==PAPER_NONE);
+    paper.Observe(0,35000,false,0,0);
+    paper.Observe(1,36000,false,10,2000);
+    assert(paper.Observe(0,37000,false,0,0)==PAPER_CLOSED);
+    assert(paper.Direction()==0 && paper.ConfirmedAt()==0);
+    assert(paper.Observe(1,68000,false,11,2001)==PAPER_NONE);
     assert(paper.OpenedAt()==0); // An old flat sample cannot arm a new estimate.
+    assert(!EstimateUpdateSecondsValid(0));
+    assert(EstimateUpdateSecondsValid(1));
+    assert(EstimateUpdateSecondsValid(2));
+    assert(EstimateUpdateSecondsValid(30));
+    assert(!EstimateUpdateSecondsValid(31));
+    assert(!EstimateFollowUpSecondsValid(0));
+    assert(EstimateFollowUpSecondsValid(1));
+    assert(EstimateFollowUpSecondsValid(600));
+    assert(EstimateFollowUpSecondsValid(3600));
+    assert(!EstimateFollowUpSecondsValid(3601));
+    assert(ReceiverDelayMs(100000,400000,60)==330000);
+    assert(ReceiverDelayMs(400000,400000,60)==30000); // Grace while the browser publishes.
+    assert(ReceiverDelayMs(429999,400000,60)==1);
+    assert(ReceiverDelayMs(430000,400000,60)==60000); // Overdue: fall back to the receiver interval.
+    assert(ReceiverDelayMs(430000,0,60)==60000); // Legacy extension.
+    assert(BridgeTimerDelaySeconds(125000,400000,155000)==30);
+    assert(BridgeTimerDelaySeconds(100000,115000,160000)==15); // An idle estimate cannot delay the receiver.
+    assert(BridgeTimerDelaySeconds(115000,175000,160000)==45);
+    assert(BridgeTimerDelaySeconds(160000,175000,162000)==2);
+    assert(BridgeTimerDelaySeconds(162000,175000,0)==13); // Estimate checks disabled.
+    assert(BridgeTimerDelaySeconds(174999,175000,0)==1);
+    const int default_index=3;
+    assert(!TradeIndexAllows(2,EffectiveTradeIndex(default_index,-1)));
+    assert(TradeIndexAllows(3,EffectiveTradeIndex(default_index,-1)));
+    assert(TradeIndexAllows(0,EffectiveTradeIndex(default_index,0)));
+    assert(!TradeIndexAllows(0,EffectiveTradeIndex(0,2)));
+    assert(TradeIndexAllows(2,EffectiveTradeIndex(0,2)));
+    assert(!TradeIndexAllows(3,EffectiveTradeIndex(default_index,4)));
     assert(EstimateOrderFresh(1000,2000,14000,17000,19000));
     assert(!EstimateOrderFresh(0,2000,14000,17000,19000)); // Trading permission or the chart switch is off.
     assert(!EstimateOrderFresh(3000,2000,14000,17000,19000)); // Opened before arming.
@@ -114,5 +135,118 @@ int main() {
     assert(!EstimateOrderFresh(1000,2000,14000,17000,16999)); // Future source timestamp.
     assert(MathAbs(StopPriceFromPoints(100.03,-0.25,0.05)-99.75)<1e-9);
     assert(MathAbs(StopPriceFromPoints(100.03,0.25,0.05)-100.30)<1e-9);
+    assert(EstimatedStopPrice(1,1.25,0,0.00001,0.00001)==0);
+    assert(EstimatedStopPrice(-1,1.25,0,0.00001,0.00001)==0);
+    assert(MathAbs(EstimatedStopPrice(1,100.03,25,0.01,0.05)-99.75)<1e-9);
+    assert(MathAbs(EstimatedStopPrice(-1,100.03,25,0.01,0.05)-100.30)<1e-9);
+    const int64_t follow_up_ms=270000;
+    PaperDirectionCycle polled;
+    polled.ArmObservedOpening(1,follow_up_ms);
+    assert(polled.Observe(1,400000,false,-1,1.25)==PAPER_OPENED);
+    assert(polled.Observe(1,408000,true,-2,1.24)==PAPER_NONE); // First Buy vote.
+    assert(polled.Observe(1,416000,true,-1,1.23)==PAPER_NONE); // Sell replaces Buy.
+    assert(polled.Observe(1,424000,true,-1,1.24)==PAPER_NONE); // An unchanged poll supplies no vote.
+    assert(polled.Observe(1,432000,true,-2,1.25)==PAPER_ESTIMATED);
+    assert(polled.Observe(1,440000,true,-3,1.26)==PAPER_NONE);
+    assert(polled.Direction()==-1 && polled.ConfirmedAt()==432000);
+
+    PaperDirectionCycle added; added.Reset();
+    assert(added.Observe(3,500000,false,-2,0.91)==PAPER_NONE);
+    added.ArmObservedOpening(4,follow_up_ms);
+    assert(added.Observe(4,508000,false,-4,0.90)==PAPER_OPENED);
+    assert(added.Observe(4,516000,true,-3,0.91)==PAPER_NONE);
+    assert(added.Observe(4,524000,true,-2,0.92)==PAPER_ESTIMATED);
+    assert(added.Direction()==1);
+    assert(added.Observe(3,532000,true,-10,0.89)==PAPER_INTERRUPTED);
+    assert(added.Direction()==0);
+    assert(PanelDirectionRestartAllowed(300,100000,220000));
+    assert(!PanelDirectionRestartAllowed(300,100000,220001));
+    assert(PanelDirectionRestartAllowed(900,100000,520000));
+    assert(!PanelDirectionRestartAllowed(900,100000,520001));
+    assert(!PanelDirectionRestartAllowed(60,100000,100000));
+    assert(!PanelDirectionRestartAllowed(300,100000,99000));
+    assert(!PanelDirectionRestartAllowed(300,0,1000));
+    assert(PanelBiasMatchesOpening(3,4,550000,560000));
+    assert(!PanelBiasMatchesOpening(0,1,550000,560000));
+    assert(!PanelBiasMatchesOpening(3,5,550000,560000));
+    assert(PanelBiasMatchesOpening(3,5,550000,560000,3));
+    assert(!PanelBiasMatchesOpening(2,5,550000,560000,3));
+    assert(!PanelBiasMatchesOpening(0,2,550000,560000,0));
+    assert(!PanelBiasMatchesOpening(3,4,560000,560000));
+    assert(!PanelBiasMatchesOpening(3,4,565000,560000));
+    assert(PanelOpeningMatchesObservation(3,3,550000,558000));
+    assert(!PanelOpeningMatchesObservation(3,4,550000,558000));
+    assert(!PanelOpeningMatchesObservation(3,0,550000,558000));
+    assert(!PanelOpeningMatchesObservation(3,3,559000,558000));
+
+    PaperDirectionCycle biased; biased.Reset();
+    assert(biased.Observe(4,560000,false,-7,0,true,-1)==PAPER_NONE);
+    biased.ArmObservedOpening(4,follow_up_ms);
+    assert(biased.Observe(4,560000,false,-7,0,true,-1)==PAPER_PANEL_DIRECTION);
+    assert(biased.UsedPanelDirection() && biased.Direction()==-1);
+    assert(biased.OpeningCount()==4);
+    assert(EstimateOrderFresh(559000,biased.OpenedAt(),biased.ConfirmedAt(),biased.LastSourceAt(),561000));
+    assert(biased.Observe(4,564000,true,-6,0.92,true,1)==PAPER_NONE);
+    assert(biased.Direction()==-1 && biased.ConfirmedAt()==560000);
+    assert(biased.Observe(3,568000,false,-4,0.92)==PAPER_INTERRUPTED);
+    assert(!biased.UsedPanelDirection());
+    assert(biased.OpeningCount()==0);
+
+    biased.ArmObservedOpening(4,follow_up_ms);
+    assert(biased.Observe(4,600000,false,-7,0.91,false,1)==PAPER_OPENED);
+    assert(!biased.UsedPanelDirection() && biased.Direction()==0);
+    assert(biased.Observe(4,608000,true,-8,0.92)==PAPER_NONE);
+    assert(biased.Observe(4,616000,true,-9,0.93,false)==PAPER_NONE); // Stale sample clears the streak.
+    assert(biased.Observe(4,624000,true,-10,0.94)==PAPER_NONE);
+    assert(biased.Observe(4,632000,true,-11,0.95)==PAPER_NONE);
+    assert(biased.Observe(4,640000,true,-12,0.96)==PAPER_ESTIMATED);
+    assert(!biased.UsedPanelDirection() && biased.Direction()==-1);
+
+    // The G26V36 opening was flat-to-one and needed fresh P/L moves after the old 55-second cutoff.
+    PaperDirectionCycle gold;
+    const int64_t opening=700000;
+    gold.ArmObservedOpening(1,follow_up_ms);
+    assert(gold.Observe(1,opening,false,-3.29,3764.985)==PAPER_OPENED);
+    for(int elapsed=8000;elapsed<120000;elapsed+=8000)
+        assert(gold.Observe(1,opening+elapsed,true,-3.29,3764.50)==PAPER_NONE);
+    assert(gold.Observe(1,opening+120000,true,-6.19,3766.50)==PAPER_NONE);
+    for(int elapsed=128000;elapsed<240000;elapsed+=8000)
+        assert(gold.Observe(1,opening+elapsed,true,-6.19,3766.75)==PAPER_NONE);
+    assert(gold.Observe(1,opening+240000,true,-9.10,3768.10)==PAPER_ESTIMATED);
+    assert(gold.Direction()==-1 && gold.OpenedAt()==opening);
+    assert(EstimateOrderFresh(opening-5000,opening,gold.ConfirmedAt(),gold.LastSourceAt(),opening+241000));
+
+    gold.ArmObservedOpening(1,follow_up_ms);
+    assert(gold.Observe(1,opening,false,-3.29,3764.985)==PAPER_OPENED);
+    assert(gold.Observe(1,opening+8000,true,-4.0,3765.50)==PAPER_NONE);
+    assert(gold.PendingPolledOpening(opening+48000));
+    assert(gold.Observe(1,opening+48000,true,-5.0,3766.00)==PAPER_NONE); // A gap discards the earlier comparison.
+    assert(gold.Observe(1,opening+56000,true,-6.0,3767.00)==PAPER_NONE);
+    assert(gold.Observe(1,opening+64000,true,-7.0,3768.00)==PAPER_ESTIMATED);
+
+    gold.ArmObservedOpening(1,follow_up_ms);
+    assert(gold.Observe(1,opening,false,-3.29,3764.985)==PAPER_OPENED);
+    assert(gold.Observe(1,opening+8000,true,-4.0,3765.50)==PAPER_NONE);
+    assert(gold.Observe(1,opening+16000,false,-5.0,3766.00)==PAPER_INTERRUPTED); // Replaced position.
+    assert(gold.Observe(1,opening+24000,true,-6.0,3767.00)==PAPER_NONE);
+    assert(gold.Direction()==0 && !gold.PendingPolledOpening(opening+24000));
+
+    gold.ArmObservedOpening(1,600000);
+    assert(gold.Observe(1,opening,false,-3.29,3764.985)==PAPER_OPENED);
+    assert(gold.PendingPolledOpening(opening+270001));
+    assert(gold.Observe(1,opening+480000,true,-6.19,3766.50)==PAPER_NONE);
+    assert(gold.Observe(1,opening+488000,true,-9.10,3768.10)==PAPER_NONE);
+    assert(gold.Observe(1,opening+496000,true,-10.10,3769.10)==PAPER_ESTIMATED);
+
+    gold.ArmObservedOpening(1,follow_up_ms);
+    assert(gold.Observe(1,opening,false,-3.29,3764.985)==PAPER_OPENED);
+    assert(gold.PendingPolledOpening(opening+follow_up_ms));
+    assert(!gold.PendingPolledOpening(opening+follow_up_ms+1));
+    assert(gold.Observe(1,opening+follow_up_ms+1,true,-5.0,3766.00)==PAPER_INTERRUPTED);
+
+    gold.ArmObservedOpening(1,180000);
+    assert(gold.Observe(1,opening,false,-3.29,3764.985)==PAPER_OPENED);
+    assert(gold.PendingPolledOpening(opening+180000));
+    assert(gold.Observe(1,opening+180001,true,-5.0,3766.00)==PAPER_INTERRUPTED);
     std::puts("MT5 direction and trade-cycle logic: all assertions passed.");
 }

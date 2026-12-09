@@ -77,7 +77,10 @@ test("an unchanged or aging source caption never renews its timestamp", () => {
   const older = readSample(caption("20 Seconds ago"), 130_000, first);
   assert.equal(older.at, first.at);
   assert.equal(readSample(caption("1 Second ago"), 135_000, older).at, 133_000);
-  assert.equal(readSample(caption("4 Minutes ago"), 135_000, older), null);
+  const stale = readSample(caption("1 minute ago"), 135_000, older);
+  assert.ok(135_000 - stale.at >= 60_000);
+  assert.equal(readSample(caption("23 Seconds ago"), 155_000, stale).at, 131_000);
+  assert.ok(135_000 - readSample(caption("40 Seconds ago"), 135_000, first).at >= 40_000);
   const absolute = { querySelector: () => ({ getAttribute: () => "2026-12-07T01:00:00Z" }) };
   assert.equal(readSample(absolute, Date.parse("2026-12-07T01:00:01Z")).at, Date.parse("2026-12-07T01:00:00Z"));
 });

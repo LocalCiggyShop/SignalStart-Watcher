@@ -8,13 +8,14 @@ import {
   isZero,
   tidyName,
   pollMinutesFromSettings,
+  previousTradeCountAgeMinutes,
   percentChange
 } from "./shared.js";
 import { installAvailableUpdate } from "./browser-updater.js";
 import { handleTelegramMessage, sendTelegramAlert } from "./telegram.js";
-import { createMt5FileBridge, mt5Available, mt5CheckMinutes, mt5SignalIds, MT5_DELIVERY_GRACE_MS,
-  MT5_MAX_MINUTES, MT5_SOURCE_LEASE_MS } from "./mt5-file-bridge.js";
-import { COPY_SOURCE_TIMEOUT, copyOrder, newCopyRows, sortNewTrades, sourceTradeSymbols, validateCopyRows } from "./trade-copy.js";
+import { createMt5FileBridge, mt5Available, mt5SignalIds, MT5_DELIVERY_GRACE_MS, MT5_SOURCE_LEASE_MS } from "./mt5-file-bridge.js";
+import { COPY_SOURCE_TIMEOUT, copyCloseCandidates, copyCloseGroup, copyOrder,
+  newCopyRows, orderNewTrades, sourceTradeSymbols, validateCopyRows } from "./trade-copy.js";
 
 const ALARM_NAME = "signalstart-poll";
 const MT5_ACTIVE_LIMIT = 100;
@@ -28,6 +29,7 @@ const OFFSCREEN_URL = new URL("./offscreen.html", import.meta.url);
 const POPUP_URL = new URL("./popup.html", import.meta.url).href;
 const UPDATE_PAGES = ["popup.html", "updates.html"].map(page => new URL(page, import.meta.url).href);
 let pollingPromise = null;
+let mt5PollDueAt = 0, mt5PollCompletedAt = 0;
 let historyBackfill;
 let offscreenCreating = null;
 let bootstrapPromise = null;
@@ -40,7 +42,9 @@ const activeFetches = new Set();
 const copySources = new Map();
 let copyQueue = Promise.resolve();
 let mt5SourceTimer;
-let directionSource;
+const directionSources = new Map();
+const pollCloseSources = new Map();
+const POLL_TRADE_RECHECK_MS = 8000;
 const DIRECTION_SAMPLE_LIMIT = 1000;
 const DIRECTION_RETENTION_MS = 65 * 60_000;
 const manifest = chrome.runtime.getManifest?.();
@@ -77,19 +81,19 @@ async function getState() {
   ]);
   const storedSettings = data[STORAGE_KEYS.settings] || {};
   const signals = data[STORAGE_KEYS.signals] || {};
-  const [firstSelectedId] = mt5SignalIds(data.mt5Connection);
-  const directionSignalId = data.mt5Status?.state === "ready" && data.monitoringPaused !== "browser" &&
-    signals[firstSelectedId] && signals[firstSelectedId].enabled !== false ? firstSelectedId : "";
+  const connection = data.mt5Connection;
+  const signalIds = mt5SignalIds(connection);
+  const directionSignalIds = data.mt5Status?.state === "ready" && data.monitoringPaused !== "browser"
+    ? signalIds.filter(id => signals[id] && signals[id].enabled !== false) : [];
   return {
     signals,
     settings: activeSettings(storedSettings),
     monitoringPaused: data.monitoringPaused === "browser" ? "browser" : "",
     ...(mt5Bridge ? {
-      mt5Connection: data.mt5Connection && { ...data.mt5Connection,
-        copyTrades: !!data.mt5Connection.checkMinutes && data.mt5Connection.copyTrades === true &&
-          data.mt5Status?.state === "ready" && !!data.mt5Status.armId &&
-          data.mt5Connection.armId === data.mt5Status.armId },
-      mt5DirectionSignalId: directionSignalId,
+      mt5Connection: connection && { signalIds, armId: connection.armId,
+        copyTrades: connection.copyTrades === true && !!data.mt5Status?.armId &&
+          data.mt5Status.state === "ready" && connection.armId === data.mt5Status.armId },
+      mt5DirectionSignalIds: directionSignalIds,
       mt5Status: data.mt5Status, mt5Trades: data.mt5Trades, mt5Alerts: data.mt5Alerts || []
     } : {})
   };
@@ -103,12 +107,16 @@ function mt5SelectedSignals(state) {
 async function readMt5State(destination, receipts = []) {
   const state = await getState();
   const selected = state.monitoringPaused ? [] : mt5SelectedSignals(state);
-  const [signal] = selected;
-  if (directionSource && (directionSource.signalId !== state.mt5DirectionSignalId ||
-      directionSource.selectionId !== destination.id)) directionSource = undefined;
-  const checkMinutes = mt5CheckMinutes(state.mt5Connection);
+  const signal = selected.find(entry => Number.isFinite(entry.floatingValue));
+  for (const [id, source] of directionSources) {
+    if (!state.mt5DirectionSignalIds.includes(id) || source.selectionId !== destination.id) directionSources.delete(id);
+  }
+  for (const [id, source] of pollCloseSources) {
+    if (!state.mt5DirectionSignalIds.includes(id) || source.selectionId !== destination.id) pollCloseSources.delete(id);
+  }
+  const pollMinutes = pollMinutesFromSettings(state.settings);
   const now = Date.now();
-  backfillMt5History(selected, now, pollMinutesFromSettings(state.settings));
+  backfillMt5History(selected, now, pollMinutes);
   const copying = state.mt5Connection?.copyTrades === true && state.mt5Status?.selectionId === destination.id &&
     state.mt5Connection.armId === destination.armId;
   syncMt5SourceChecks(state, now);
@@ -128,23 +136,34 @@ async function readMt5State(destination, receipts = []) {
   }
   // Read settled receipts for every retained unresolved ID, even when the EA no longer polls it.
   const batchCount = Math.max(1, Math.ceil(reconcile.length / MT5_RECEIPT_LIMIT));
-  const batch = Math.floor(now / (checkMinutes * 60_000)) % batchCount;
+  const batch = Math.floor(now / (pollMinutes * 60_000)) % batchCount;
   const start = batch * MT5_RECEIPT_LIMIT;
   const orders = [...executable, ...reconcile.slice(start, start + MT5_RECEIPT_LIMIT)];
+  const closes = (state.mt5Trades?.closes || []).filter(close => close.selectionId === destination.id &&
+    active.has(close.signalId) && close.expiresAt > now && (close.group
+      ? state.mt5DirectionSignalIds.includes(close.signalId) : copying && close.armId === destination.armId))
+    .slice(-MT5_ACTIVE_LIMIT).map(close => ({ ...close,
+      activeUntil: Math.min(close.expiresAt, close.at + pollMinutes * 60_000 + MT5_DELIVERY_GRACE_MS)
+    })).filter(close => close.activeUntil > now);
   return {
     panelSignals: [...new Set(mt5SignalIds(state.mt5Connection))]
       .map(id => state.signals[id]).filter(Boolean).map(signal => ({
         ...signal, enabled: !state.monitoringPaused && signal.enabled !== false,
-        copying: copying && active.has(signal.id)
+        copying: copying && active.has(signal.id),
+        symbolTradeNumbers: state.mt5Trades?.symbolTradeNumbers?.[signal.id]
       })),
-    directionFeed: {
-      signalId: state.mt5DirectionSignalId,
-      samples: directionSource?.samples.filter(sample => now - sample.at < DIRECTION_RETENTION_MS) || []
+    directionFeeds: state.mt5DirectionSignalIds.map(signalId => ({
+      signalId, samples: directionSources.get(signalId)?.samples.filter(sample => now - sample.at < DIRECTION_RETENTION_MS) || []
+    })),
+    pollSchedule: {
+      minutes: state.monitoringPaused || !mt5PollDueAt ? 0 : pollMinutes,
+      dueAt: state.monitoringPaused ? 0 : mt5PollDueAt,
+      completedAt: mt5PollCompletedAt
     },
-    checkMinutes, orders, hasUnresolved: unresolved.length > 0,
+    pollMinutes, orders, closes, hasUnresolved: unresolved.length > 0,
     signal: signal && Number.isFinite(signal.floatingValue) ? signal : null,
     notificationsEnabled: selected.length > 0 && state.settings.notificationsEnabled !== false,
-    alerts: selected.length ? state.mt5Alerts.filter(alert => now - alert.at < checkMinutes * 60_000 + MT5_DELIVERY_GRACE_MS) : []
+    alerts: selected.length ? state.mt5Alerts.filter(alert => now - alert.at < pollMinutes * 60_000 + MT5_DELIVERY_GRACE_MS) : []
   };
 }
 
@@ -215,25 +234,25 @@ function serializeTradeCopy(action) {
 
 function resetCopySources(ids, trades) {
   const notes = { ...trades?.notes };
+  const estimateNotes = { ...trades?.estimateNotes };
   for (const id of ids) {
     copySources.delete(id);
+    pollCloseSources.delete(id);
     delete notes[id];
+    delete estimateNotes[id];
   }
   const orders = (trades?.orders || []).map(order =>
     ids.has(order.signalId) && ["detected", "sent"].includes(order.status) ? { ...order, cancelled: true } : order);
-  return { ...trades, notes, orders };
+  return { ...trades, notes, estimateNotes, orders, ...(trades?.closes && { closes: trades.closes.filter(close => !ids.has(close.signalId)) }) };
 }
 
-function configureMt5({ signalIds, checkMinutes, copyTrades }) {
+function configureMt5({ signalIds, copyTrades }) {
   return serializeTradeCopy(async () => {
-    const { signals, mt5Connection, mt5Status, mt5Trades } = await getState();
+    const { signals, settings, mt5Connection, mt5Status, mt5Trades } = await getState();
     const previous = mt5SignalIds(mt5Connection);
     if (!Array.isArray(signalIds) || signalIds.some(id => typeof id !== "string" || !/^\d{1,19}$/.test(id) ||
         !signals[id] || (signals[id].enabled === false && !previous.includes(id)))) {
       throw new Error("Choose active watched signals for MT5.");
-    }
-    if (!Number.isInteger(checkMinutes) || checkMinutes < 1 || checkMinutes > MT5_MAX_MINUTES) {
-      throw new Error(`Use a check interval between 1 and ${MT5_MAX_MINUTES} minutes.`);
     }
     const selected = [...new Set(signalIds)];
     const armed = selected.length > 0 && copyTrades === true;
@@ -243,20 +262,67 @@ function configureMt5({ signalIds, checkMinutes, copyTrades }) {
     const removed = new Set(previous.filter(id => !armed || !mt5Connection?.copyTrades || !selected.includes(id)));
     const trades = removed.size ? resetCopySources(removed, mt5Trades) : mt5Trades;
     await chrome.storage.local.set({
-      mt5Connection: { signalIds: selected, checkMinutes, ...(armed ? { copyTrades: true, armId: mt5Status.armId } : {}) },
+      mt5Connection: { signalIds: selected, ...(armed ? { copyTrades: true, armId: mt5Status.armId } : {}) },
       ...(!selected.length ? { mt5Alerts: [] } : {}),
       ...(trades ? { mt5Trades: trades } : {})
     });
     const published = await mt5Bridge.publish();
-    await syncMt5ReceiptAlarm(trades?.orders || [], checkMinutes);
+    await syncMt5ReceiptAlarm(trades?.orders || [], pollMinutesFromSettings(settings));
     if (published?.state !== "ready" && (armed || mt5Connection?.copyTrades)) {
       const carrier = published?.error ? ` ${published.error}` : "";
       return { applied: true, error: armed
         ? `Copying is off. Restore the MT5 connection and enable it again.${carrier}`
-        : `Copying is off here. The last MT5 file may still authorize orders for up to 30 seconds.${carrier}` };
+        : `Copying is off here. The last MT5 file may still authorize entries for up to 30 seconds and closes until their delivery deadline.${carrier}` };
     }
     return { ok: true };
   });
+}
+
+async function observedMt5Closes(state, signalId, { rows, groups }, current, at, copying) {
+  const { selectionId, armId } = state.mt5Status;
+  const expiresAt = at + pollMinutesFromSettings(state.settings) * 60_000 + MT5_DELIVERY_GRACE_MS;
+  const close = { signalId, selectionId, armId, at, expiresAt };
+  const confirmed = [];
+  const removedGroups = new Set(groups);
+  if (copying) {
+    const exactIds = new Set();
+    for (const row of rows) {
+      // The EA checks its durable receipt before acting, even if browser history has been trimmed.
+      const { id } = await copyOrder(signalId, row, at);
+      exactIds.add(id);
+      confirmed.push({ ...close, id, rowKey: row.key, sourceGroup: row.group, group: false });
+    }
+    if (removedGroups.size) {
+      const openKeys = new Set(current.map(row => row.key));
+      // A fresh poll can confirm an entire group disappeared after the worker lost its in-memory rows.
+      for (const order of state.mt5Trades?.orders || []) {
+        if (order.signalId !== signalId || !sameRecipient(order, state.mt5Status) || order.at >= at ||
+            !removedGroups.has(order.sourceGroup) || exactIds.has(order.id) || openKeys.has(order.rowKey) ||
+            ["skipped", "rejected"].includes(order.status)) continue;
+        confirmed.push({ ...close, id: order.id, rowKey: order.rowKey, sourceGroup: order.sourceGroup,
+          group: false, byGroup: true });
+      }
+    }
+  }
+  if (state.mt5DirectionSignalIds.includes(signalId)) {
+    for (const group of removedGroups) {
+      const id = await copyCloseGroup(signalId, group);
+      if (id) confirmed.push({ ...close, id, sourceGroup: group, group: true });
+    }
+  }
+  return confirmed;
+}
+
+function updateMt5Closes(state, signalId, rows, confirmed, at, now) {
+  const saved = state.mt5Trades?.closes || [];
+  const selection = state.mt5Status.selectionId;
+  const stillClosed = saved.filter(close => close.signalId !== signalId || close.selectionId !== selection || close.at > at ||
+    !rows.some(row => (!close.group && row.key === close.rowKey) ||
+      ((close.group || close.byGroup) && row.group === close.sourceGroup)));
+  const newCloses = confirmed.filter(close => !stillClosed.some(old => old.expiresAt > now &&
+    old.selectionId === close.selectionId && old.id === close.id && old.group === close.group));
+  if (!newCloses.length) return stillClosed.length === saved.length ? saved : stillClosed;
+  return [...stillClosed.filter(close => close.expiresAt > now), ...newCloses].slice(-MT5_HISTORY_LIMIT);
 }
 
 function observeMt5Trades(payload, documentId, tabId) {
@@ -265,13 +331,15 @@ function observeMt5Trades(payload, documentId, tabId) {
     const id = parseAnalysisUrl(payload.url)?.id;
     const signal = state.signals[id];
     const copying = state.mt5Connection?.copyTrades && mt5SignalIds(state.mt5Connection).includes(id);
-    if (state.monitoringPaused || (!copying && state.mt5DirectionSignalId !== id) ||
+    if (state.monitoringPaused || (!copying && !state.mt5DirectionSignalIds.includes(id)) ||
         !signal || signal.enabled === false) return { ok: true };
     const source = copySources.get(id);
     const now = Date.now();
     const observedAt = Math.floor(payload.capturedAt);
     if (!Number.isFinite(payload.capturedAt) || observedAt > now + 1000 || now - observedAt >= COPY_SOURCE_TIMEOUT ||
         (source && observedAt <= source.observedAt)) return { ok: true };
+    const direction = directionSources.get(id);
+    const polledTrade = direction?.selectionId === state.mt5Status?.selectionId ? direction?.polledTrade : null;
     const recentSource = source && now - source.observedAt < COPY_SOURCE_TIMEOUT;
     if (recentSource && source.documentId !== documentId && source.rows &&
         now - source.sourceAt < MT5_SOURCE_LEASE_MS) return { ok: true };
@@ -280,27 +348,46 @@ function observeMt5Trades(payload, documentId, tabId) {
     const verified = payload.online === true && Number.isFinite(payload.sourceAt) &&
       sourceAt <= observedAt && now - sourceAt < MT5_SOURCE_LEASE_MS;
     const rows = verified ? validateCopyRows(payload.rows, payload.count) : null;
+    if (polledTrade && rows && !polledTrade.interrupted && sourceAt > direction.lastAt &&
+        (directionBasketKey(rows) !== polledTrade.basket || directionBasketSymbol(rows) !== polledTrade.symbol ||
+          rows.some(row => row.side !== 0 && polledTrade.entries.some(entry => entry.group === row.group)))) {
+      interruptPolledTrade(direction, observedAt);
+      void mt5Bridge.publish().catch(console.warn);
+    }
     const existing = state.mt5Trades?.orders || [];
     let note = verified ? "Waiting for a complete Open Trades table with identifiable rows."
       : "Copying paused for this signal. Waiting for a fresh SignalStart update.";
     let orders = existing;
+    const savedCloses = state.mt5Trades?.closes || [];
+    let closes = savedCloses;
     const continuous = rows && recentSource && source.documentId === documentId && source.rows &&
       sourceAt >= source.sourceAt && sourceAt - source.sourceAt <= MT5_SOURCE_LEASE_MS &&
       observedAt - source.sourceAt < MT5_SOURCE_LEASE_MS;
     const openRows = new Map();
-    const newRows = continuous ? sortNewTrades(newCopyRows(source.rows, rows)) : [];
-    const lastNumber = state.mt5Trades?.tradeNumbers?.[id] ?? 0;
-    let tradeNumber = lastNumber;
+    const { byOpening, newestFirst } = orderNewTrades(continuous ? newCopyRows(source.rows, rows) : []);
+    const previousNumbers = state.mt5Trades?.symbolTradeNumbers?.[id] ?? {};
+    let symbolTradeNumbers = previousNumbers;
     const knownNumbers = new Map(continuous ? source.rows.filter(row => row.tradeIndex).map(row => [row.key, row.tradeIndex]) : []);
     const { account, server } = state.mt5Status;
     const existingIds = new Set(existing.filter(order => sameRecipient(order, { account, server })).map(order => order.id));
-    const added = [];
-    for (const row of newRows) {
+    const added = new Map();
+    for (const row of byOpening) {
+      const pendingEstimate = polledTrade?.entries.find(entry => entry.group === row.group);
+      if (pendingEstimate) {
+        knownNumbers.set(row.key, pendingEstimate.tradeIndex);
+        continue;
+      }
       const order = await copyOrder(id, row, observedAt);
       if (existingIds.has(order.id)) continue;
-      if (!row.key.startsWith("ambiguous:")) knownNumbers.set(row.key, ++tradeNumber);
-      if (copying) added.push({ ...order, rowKey: row.key, tradeIndex: knownNumbers.get(row.key) ?? 0,
-        expiresAt: observedAt + mt5CheckMinutes(state.mt5Connection) * 60_000 + MT5_DELIVERY_GRACE_MS,
+      if (row.symbol && !row.key.startsWith("ambiguous:")) {
+        const symbol = row.symbol.toUpperCase();
+        if (symbolTradeNumbers === previousNumbers) symbolTradeNumbers = { ...previousNumbers };
+        const index = (symbolTradeNumbers[symbol] ?? 0) + 1;
+        symbolTradeNumbers[symbol] = index;
+        knownNumbers.set(row.key, index);
+      }
+      if (copying) added.set(row, { ...order, rowKey: row.key, sourceGroup: row.group, symbolTradeIndex: knownNumbers.get(row.key) ?? 0,
+        expiresAt: observedAt + pollMinutesFromSettings(state.settings) * 60_000 + MT5_DELIVERY_GRACE_MS,
         signalName: signal.name, account, server });
     }
     let nextSource = { documentId, tabId, observedAt, sourceAt: 0, openRows };
@@ -316,7 +403,17 @@ function observeMt5Trades(payload, documentId, tabId) {
         if (!row.reason && counts.get(row.key) === 1) openRows.set(row.key, row);
       }
       const single = rows.length === 1 ? observed.get(rows[0].key) : undefined;
-      nextSource = { ...nextSource, sourceAt, single, rows: [...observed.values()].slice(-1000) };
+      let closeObservation = continuous ? source.closeObservation : undefined;
+      if (!closeObservation || sourceAt > closeObservation.at) {
+        const polled = pollCloseSources.get(id);
+        if (!polled || polled.selectionId !== state.mt5Status.selectionId || sourceAt > polled.at) {
+          const confirmed = closeObservation ? await observedMt5Closes(state, id,
+            copyCloseCandidates(closeObservation.rows, rows), rows, sourceAt, copying) : [];
+          closes = updateMt5Closes(state, id, rows, confirmed, sourceAt, now);
+        }
+        closeObservation = { at: sourceAt, rows };
+      }
+      nextSource = { ...nextSource, sourceAt, single, closeObservation, rows: [...observed.values()].slice(-1000) };
       note = "Watching for new positions in the SignalStart tab.";
     }
 
@@ -333,47 +430,63 @@ function observeMt5Trades(payload, documentId, tabId) {
         return { ...order, cancelled: true, status: "review", reason };
       });
     }
-    if (added.length) {
+    if (copying && openRows.size && orders.some(order => order.signalId === id && !order.sourceGroup &&
+        sameRecipient(order, { account, server }) && openRows.get(order.rowKey)?.group)) {
+      orders = orders.map(order => {
+        const group = order.signalId === id && !order.sourceGroup && sameRecipient(order, { account, server })
+          ? openRows.get(order.rowKey)?.group : "";
+        return group ? { ...order, sourceGroup: group } : order;
+      });
+    }
+    if (added.size) {
       const active = orders.filter(order => canStillSend(order, now)).length;
       let capacity = MT5_ACTIVE_LIMIT - active;
-      const fresh = added.map(order => {
-        if (order.status !== "detected" || capacity-- > 0) return order;
-        note = "Trade queue full. Some new positions were skipped.";
-        return { ...order, status: "skipped", reason: "Trade queue full when this position was detected." };
-      });
-      if (fresh.length) {
-        const combined = [...orders, ...fresh];
-        const current = combined.filter(order => canStillSend(order, now));
-        const currentOrders = new Set(current);
-        const history = new Set(combined.filter(order => !currentOrders.has(order)).slice(-(MT5_HISTORY_LIMIT - current.length)));
-        orders = combined.filter(order => currentOrders.has(order) || history.has(order));
+      const fresh = [];
+      for (const row of newestFirst) {
+        const order = added.get(row);
+        if (!order) continue;
+        if (order.status === "detected" && capacity-- <= 0) {
+          note = "Trade queue full. Some new positions were skipped.";
+          fresh.push({ ...order, status: "skipped", reason: "Trade queue full when this position was detected." });
+        } else {
+          fresh.push(order);
+        }
       }
+      const combined = [...orders, ...fresh];
+      const current = combined.filter(order => canStillSend(order, now));
+      const currentOrders = new Set(current);
+      const history = new Set(combined.filter(order => !currentOrders.has(order)).slice(-(MT5_HISTORY_LIMIT - current.length)));
+      orders = combined.filter(order => currentOrders.has(order) || history.has(order));
     }
     if (orders.length === existing.length && orders.every((order, index) => order === existing[index])) orders = existing;
-    if (tradeNumber !== lastNumber || (copying && note !== state.mt5Trades?.notes?.[id]) || orders !== existing) {
+    if (symbolTradeNumbers !== previousNumbers || (copying && note !== state.mt5Trades?.notes?.[id]) || orders !== existing || closes !== savedCloses) {
       await chrome.storage.local.set({ mt5Trades: { ...state.mt5Trades, orders,
+        ...(closes !== savedCloses && { closes }),
         notes: copying ? { ...state.mt5Trades?.notes, [id]: note } : state.mt5Trades?.notes ?? {},
-        tradeNumbers: { ...state.mt5Trades?.tradeNumbers, [id]: tradeNumber } } });
+        ...(symbolTradeNumbers !== previousNumbers && {
+          symbolTradeNumbers: { ...state.mt5Trades?.symbolTradeNumbers, [id]: symbolTradeNumbers }
+        }) } });
     }
     copySources.set(id, nextSource);
-    if (orders !== existing) await syncMt5ReceiptAlarm(orders, mt5CheckMinutes(state.mt5Connection));
-    if (orders !== existing || renewing) void mt5Bridge.publish().catch(console.warn);
+    if (orders !== existing) await syncMt5ReceiptAlarm(orders, pollMinutesFromSettings(state.settings));
+    if (orders !== existing || renewing || closes !== savedCloses || symbolTradeNumbers !== previousNumbers)
+      void mt5Bridge.publish().catch(console.warn);
     return { ok: true };
   });
 }
 
 function observeDirectionStats(payload, documentId, tabId) {
   return serializeTradeCopy(async () => {
-    const { mt5DirectionSignalId, mt5Status } = await getState();
+    const { mt5DirectionSignalIds, mt5Status, mt5Connection } = await getState();
     const signalId = parseAnalysisUrl(payload.url)?.id;
-    if (!mt5DirectionSignalId || signalId !== mt5DirectionSignalId) return { ok: true };
+    if (!mt5DirectionSignalIds.includes(signalId)) return { ok: true };
     const now = Date.now();
     const at = Math.floor(payload.capturedAt);
     if (!Number.isSafeInteger(at) || at > now + 1000 || now - at > COPY_SOURCE_TIMEOUT) return { ok: true };
 
-    if (directionSource?.selectionId !== mt5Status.selectionId || directionSource?.signalId !== signalId) {
-      directionSource = undefined;
-    }
+    let directionSource = directionSources.get(signalId);
+    if (directionSource?.polledTrade) return { ok: true };
+    if (directionSource?.selectionId !== mt5Status.selectionId) directionSource = undefined;
     const previous = directionSource?.samples.at(-1);
     if (directionSource && (at <= Math.max(directionSource.lastAt, previous?.at ?? 0) ||
         (documentId !== directionSource.documentId && previous && previous.count !== -1 &&
@@ -385,10 +498,12 @@ function observeDirectionStats(payload, documentId, tabId) {
         // A different page may have missed a close or a replacement. Break continuity before rearming.
         samples.push({ at, sourceAt: 0, count: -1, pl: 0, key: "-", symbol: "-" });
         directionSource = { signalId, selectionId: mt5Status.selectionId, documentId, tabId, samples: samples.slice(-DIRECTION_SAMPLE_LIMIT), lastAt: at };
+        directionSources.set(signalId, directionSource);
         void mt5Bridge.publish().catch(console.warn);
         return { ok: true };
       }
       directionSource = { signalId, selectionId: mt5Status.selectionId, documentId, tabId, samples, lastAt: 0 };
+      directionSources.set(signalId, directionSource);
     }
     directionSource.lastAt = at;
 
@@ -399,26 +514,32 @@ function observeDirectionStats(payload, documentId, tabId) {
       try {
         const [date, instrument] = JSON.parse(payload.key);
         if (typeof date === "string" && /^[0-9/:. -]{4,35}$/.test(date) &&
-            typeof instrument === "string" && /^[A-Za-z0-9][A-Za-z0-9._#& -]{0,39}$/.test(instrument)) {
+            globalThis.SignalStartTradeReader.validSymbol(instrument)) {
           key = date;
-          symbol = instrument;
+          symbol = instrument.toUpperCase();
         }
       } catch {}
     }
     const fresh = Number.isSafeInteger(sourceAt) && sourceAt > 0 && sourceAt <= at && now - sourceAt < MT5_SOURCE_LEASE_MS;
-    const valid = fresh && Number.isSafeInteger(count) && count >= 0 && count <= 1000 &&
+    const validStats = fresh && Number.isSafeInteger(count) && count >= 0 && count <= 1000 &&
       Number.isFinite(pl) && Math.abs(pl) <= 1e12 && (count !== 1 || key !== "-");
-    if (valid && previous?.sourceAt === sourceAt && previous.count === count && previous.key === key && previous.symbol === symbol) return { ok: true };
+    const observed = copySources.get(signalId);
+    const single = count === 1 && observed?.documentId === documentId && observed.sourceAt === sourceAt &&
+      observed.single?.group === JSON.stringify([key, symbol]) ? observed.single : null;
+    // With verified copying armed, only a matching row with a hidden side can enter the estimator.
+    const valid = validStats && (count !== 1 || !mt5Connection?.copyTrades || single?.side === 0);
+    const replaced = valid && single && directionSource.positionKey && single.key !== directionSource.positionKey;
+    if (valid && !replaced && previous?.sourceAt === sourceAt && previous.count === count &&
+        previous.key === key && previous.symbol === symbol) return { ok: true };
     const newest = directionSource.samples.at(-1);
     const continuousTime = !previous || sourceAt > previous.sourceAt;
-    if (valid && continuousTime) {
-      // Preserve count and identity transitions. Thin repeated samples for the same state.
-      if (newest?.count === count && newest.key === key && newest.symbol === symbol && sourceAt - newest.sourceAt < 5000) return { ok: true };
-      const observed = copySources.get(signalId);
-      const tradeIndex = count === 1 && observed?.documentId === documentId && observed.sourceAt === sourceAt &&
-        observed.single?.group === JSON.stringify([key, symbol]) ? observed.single.tradeIndex : 0;
-      directionSource.samples.push({ at, sourceAt, count, pl, key, symbol, tradeIndex });
+    if (valid && continuousTime && !replaced) {
+      // Keep every fresh single-position sample for the synchronized P/L and quote comparison.
+      if (count !== 1 && newest?.count === count && sourceAt - newest.sourceAt < 5000) return { ok: true };
+      if (single || count !== 1) directionSource.positionKey = single?.key;
+      directionSource.samples.push({ at, sourceAt, count, pl, key, symbol, tradeIndex: single?.tradeIndex ?? 0 });
     } else if (newest?.count !== -1) {
+      directionSource.positionKey = undefined;
       directionSource.samples.push({ at, sourceAt: 0, count: -1, pl: 0, key: "-", symbol: "-" });
     } else if (previous) return { ok: true };
     directionSource.samples = directionSource.samples.filter(item => now - item.at < DIRECTION_RETENTION_MS).slice(-DIRECTION_SAMPLE_LIMIT);
@@ -427,9 +548,205 @@ function observeDirectionStats(payload, documentId, tabId) {
   });
 }
 
+async function recordEstimateNote(state, id, at, text) {
+  if (!at || state.mt5Trades?.estimateNotes?.[id]?.at > at) return;
+  state.mt5Trades = { ...state.mt5Trades, estimateNotes: { ...state.mt5Trades?.estimateNotes, [id]: { at, text } } };
+  await chrome.storage.local.set({ mt5Trades: state.mt5Trades });
+}
+
+async function observePolledTrade(signal, stats, capturedAt, {
+  previousSampleAt = 0, previousKeys = [], openingAt = 0, expected
+} = {}) {
+  return serializeTradeCopy(async () => {
+    const state = await getState();
+    const { id } = signal;
+    if (!state.mt5DirectionSignalIds.includes(id)) return;
+    const { selectionId } = state.mt5Status;
+    const at = Math.floor(capturedAt);
+    const now = Date.now();
+    if (openingAt && state.mt5Trades?.estimateNotes?.[id]?.at > openingAt) return;
+    if (at > now + 1000 || now - at >= COPY_SOURCE_TIMEOUT || (expected && now - openingAt >= COPY_SOURCE_TIMEOUT))
+      return recordEstimateNote(state, id, openingAt, "Estimate skipped. The opening observation arrived too late.");
+    if (expected) {
+      const current = state.signals[id];
+      const keys = expected.openTradeKeys ?? current.openTradeKeys;
+      if (current.openTrades !== expected.openTrades || stats.openTrades !== expected.openTrades ||
+          (keys && JSON.stringify(stats.openTradeKeys) !== JSON.stringify(keys)))
+        return recordEstimateNote(state, id, openingAt, "Estimate skipped. The refresh could not confirm the same opening.");
+    }
+    let source = directionSources.get(id);
+    if (source?.selectionId !== selectionId) source = undefined;
+    let trade = source?.polledTrade;
+    const previous = pollCloseSources.get(id);
+    if (at <= (previous?.at ?? 0) || at <= (source?.lastAt ?? 0))
+      return recordEstimateNote(state, id, openingAt, "Estimate refresh superseded by a newer SignalStart observation.");
+    const rows = validateCopyRows(stats.copyRows, stats.openTrades);
+    if (!rows) {
+      // A partial response for the same count can recover on the next follow-up.
+      if (trade && !openingAt && (stats.openTrades == null || stats.openTrades === trade.count)) return;
+      if (trade && interruptPolledTrade(source, at)) void mt5Bridge.publish().catch(console.warn);
+      await recordEstimateNote(state, id, openingAt, "Estimate skipped. The Open Trades table did not supply identifiable rows.");
+      return previousSampleAt ? "incomplete" : undefined;
+    }
+
+    const live = copySources.get(id)?.closeObservation;
+    const prior = previous?.selectionId === selectionId && previous.at < at ? previous : null;
+    const baseline = live && live.at < at && live.at > (prior?.at ?? 0) ? live : prior;
+    const candidates = baseline ? copyCloseCandidates(baseline.rows, rows) : { rows: [], groups: [] };
+    const identifiable = rows.every(row => row.group);
+    const openGroups = identifiable ? new Set(rows.map(row => row.group)) : null;
+    if (identifiable) {
+      for (const group of previousKeys) {
+        if (!openGroups.has(group)) candidates.groups.push(group);
+      }
+    }
+    const missing = trade && identifiable ? trade.entries.filter(entry => !openGroups.has(entry.group)) : [];
+    candidates.groups.push(...missing.map(entry => entry.group));
+    const confirmed = await observedMt5Closes(state, id, candidates, rows, at, state.mt5Connection?.copyTrades);
+    const closes = updateMt5Closes(state, id, rows, confirmed, at, now);
+    if (closes !== state.mt5Trades?.closes && (closes.length || state.mt5Trades?.closes)) {
+      state.mt5Trades = { ...state.mt5Trades, closes };
+      await chrome.storage.local.set({ mt5Trades: state.mt5Trades });
+      void mt5Bridge.publish().catch(console.warn);
+    }
+    pollCloseSources.set(id, { selectionId, at, rows });
+    const basket = directionBasketKey(rows);
+    const basketSymbol = directionBasketSymbol(rows);
+    if (openingAt && !previousSampleAt)
+      await recordEstimateNote(state, id, openingAt, "Estimate skipped. The previous open-trade count was too old or unavailable.");
+    if (previousSampleAt && (!trade || trade.basket !== basket)) {
+      const added = basketSymbol && addedDirectionRows(rows, previousKeys, signal.openTrades);
+      if (!added || !Number.isFinite(stats.floatingValue)) {
+        const reason = !basketSymbol ? "The rows must have identifiable trades on the same symbol."
+          : !added ? "The refresh could not match the new trades against the previous open rows."
+          : "The source did not supply floating P/L for the opening.";
+        await recordEstimateNote(state, id, openingAt, `Estimate skipped. ${reason}`);
+        if (!trade) return "incomplete";
+      } else {
+        const opening = await preparePolledOpening(state, signal, source, rows, added, basketSymbol, previousSampleAt, openingAt);
+        if (opening.length) {
+          let windowMs = 0;
+          try {
+            windowMs = await mt5Bridge.estimateFollowUpMs(state.mt5Status);
+            if (!windowMs) throw new Error("Check EstimateFollowUpSeconds in the EA inputs.");
+          } catch (error) {
+            await recordEstimateNote(state, id, openingAt, `Estimate skipped. ${error.message}`);
+          }
+          if (windowMs) {
+            const samples = source?.samples.filter(sample => sample.at < at) ?? [];
+            source = { selectionId, samples, lastAt: at - 1 };
+            const batch = added.length > 1 ? `${signal.openTrades}|${
+              opening.slice(1).map(entry => `${entry.key}=${entry.tradeIndex}`).join(";") || "-"}` : "";
+            source.polledTrade = trade = { entries: opening, batch, basket, symbol: basketSymbol, count: rows.length,
+              opened: at, checkUntil: at + windowMs };
+            directionSources.set(id, source);
+          }
+        }
+      }
+    }
+    if (!trade || at <= source.lastAt) return;
+    const pl = stats.floatingValue;
+    if (basket === trade.basket && basketSymbol === trade.symbol && !trade.interrupted &&
+        !rows.some(row => row.side !== 0 && trade.entries.some(entry => entry.group === row.group)) &&
+        Number.isFinite(pl) && at <= trade.checkUntil) {
+      source.lastAt = at;
+      const first = trade.entries[0];
+      const polledOpening = at === trade.opened;
+      source.samples.push({ at, sourceAt: at, count: rows.length, pl, key: first.key, symbol: trade.symbol,
+        tradeIndex: first.tradeIndex, polledOpening, batch: polledOpening ? trade.batch : "" });
+    } else {
+      if (missing.length === trade.entries.length) source.polledTrade = undefined;
+      if (!interruptPolledTrade(source, at, trade)) return;
+    }
+    source.samples = source.samples.filter(sample => now - sample.at < DIRECTION_RETENTION_MS).slice(-DIRECTION_SAMPLE_LIMIT);
+    void mt5Bridge.publish().catch(console.warn);
+    schedulePolledTradeCheck(signal, source.polledTrade);
+  });
+}
+
+async function preparePolledOpening(state, signal, source, rows, added, symbol, previousSampleAt, openingAt) {
+  const { id } = signal;
+  // A fresh flat-to-one transition in the live feed may already have authorized this position.
+  if (rows.length === 1 && source?.samples.some((sample, i, samples) => sample.at >= previousSampleAt &&
+      sample.count === 1 && samples[i - 1]?.count === 0 &&
+      sample.sourceAt - samples[i - 1].sourceAt <= MT5_SOURCE_LEASE_MS &&
+      JSON.stringify([sample.key, sample.symbol]) === rows[0].group)) {
+    await recordEstimateNote(state, id, openingAt, "Opening is already in the live estimate feed.");
+    return [];
+  }
+  const groups = new Map();
+  for (const row of rows) {
+    const group = groups.get(row.group) ?? { count: 0, visible: false };
+    group.count++;
+    group.visible ||= row.side !== 0;
+    groups.set(row.group, group);
+  }
+  const trades = state.mt5Trades || {};
+  const indices = trades.symbolTradeNumbers?.[id] || {};
+  let lastIndex = indices[symbol] ?? 0;
+  const live = copySources.get(id);
+  const verifiedGroups = live?.sourceAt >= previousSampleAt && state.mt5Connection?.copyTrades
+    ? new Set([...live.openRows.values()].map(row => row.group)) : new Set();
+  const { byOpening, newestFirst } = orderNewTrades(added);
+  const matches = new Map();
+  for (const row of byOpening) {
+    const group = groups.get(row.group);
+    // Multiple additions need independent close links. A single count increase can use the existing group close.
+    if (group.visible || (added.length > 1 && group.count !== 1)) continue;
+    const [key] = JSON.parse(row.group);
+    if (!/^[0-9/:. -]{4,35}$/.test(key)) continue;
+    const known = live?.rows?.find(item => item.key === row.key);
+    if (verifiedGroups.has(row.group)) continue;
+    const tradeIndex = group.count === 1 && known?.tradeIndex > 0 ? known.tradeIndex : ++lastIndex;
+    matches.set(row, { group: row.group, key, tradeIndex });
+  }
+  if (lastIndex !== (indices[symbol] ?? 0)) state.mt5Trades = { ...trades, symbolTradeNumbers: {
+    ...trades.symbolTradeNumbers, [id]: { ...indices, [symbol]: lastIndex }
+  } };
+  const entries = newestFirst.map(row => matches.get(row)).filter(Boolean);
+  const note = entries.length === 0 ? "Estimate skipped. The new trades had visible sides or could not be identified separately."
+    : added.length === 1 ? "Opening queued for direction estimation in MT5."
+    : `${entries.length} of ${added.length} openings queued for direction estimation in MT5.`;
+  await recordEstimateNote(state, id, openingAt, note);
+  return entries;
+}
+
+function interruptPolledTrade(source, at, trade = source.polledTrade) {
+  source.lastAt = at;
+  if (trade.interrupted) return false;
+  trade.interrupted = true;
+  source.samples.push({ at, sourceAt: 0, count: -1, pl: 0, key: "-", symbol: "-" });
+  return true;
+}
+
+function schedulePolledTradeCheck(signal, trade) {
+  if (!trade || trade.timer || Date.now() + POLL_TRADE_RECHECK_MS >= trade.checkUntil ||
+      trade.interrupted) return;
+  trade.timer = setTimeout(async () => {
+    const current = await getState();
+    if (Date.now() >= trade.checkUntil || trade.interrupted ||
+        directionSources.get(signal.id)?.polledTrade !== trade || !current.mt5DirectionSignalIds.includes(signal.id)) return;
+    try {
+      const checkedAt = observationTime();
+      const stats = await fetchWatchedStats(signal.url, { includeCopyRows: true, includeHistory: false });
+      trade.timer = undefined;
+      await observePolledTrade(signal, stats, checkedAt);
+    } catch (error) {
+      console.warn("SignalStart trade follow-up failed", error);
+    } finally {
+      if (directionSources.get(signal.id)?.polledTrade === trade) {
+        if (trade.timer === timer) trade.timer = undefined;
+        schedulePolledTradeCheck(signal, trade);
+      }
+    }
+  }, POLL_TRADE_RECHECK_MS);
+  const timer = trade.timer;
+  timer.unref?.();
+}
+
 function recordMt5Results(destination, delivered, results) {
   return serializeTradeCopy(async () => {
-    const { mt5Connection, mt5Trades, mt5Status } = await getState();
+    const { settings, mt5Trades, mt5Status } = await getState();
     if (mt5Status?.selectionId !== destination.id || !mt5Trades?.orders?.length) return;
     const offered = new Map(delivered.map(order => [order.id, order]));
     const receipts = new Map(results.map(receipt => [receipt.id, receipt]));
@@ -458,7 +775,7 @@ function recordMt5Results(destination, delivered, results) {
       // Remove terminal outcomes from the next snapshot without interrupting EA reconciliation.
       void mt5Bridge.publish();
     }
-    await syncMt5ReceiptAlarm(orders, mt5CheckMinutes(mt5Connection));
+    await syncMt5ReceiptAlarm(orders, pollMinutesFromSettings(settings));
   });
 }
 
@@ -492,13 +809,15 @@ async function testMt5() {
     { waitForWrite: true })) {
     throw new Error("Enable 'desktop notifications' on this extension to mirror alerts to MT5.");
   }
-  return { ok: true, checkMinutes: mt5CheckMinutes(state.mt5Connection) };
+  return { ok: true };
 }
 
 function activeSettings(stored) {
-  return Object.fromEntries(Object.entries(DEFAULT_SETTINGS).map(
+  const settings = Object.fromEntries(Object.entries(DEFAULT_SETTINGS).map(
     ([key, value]) => [key, stored?.[key] ?? value]
   ));
+  settings.maxPreviousTradeCountAgeMinutes = previousTradeCountAgeMinutes(settings.maxPreviousTradeCountAgeMinutes);
+  return settings;
 }
 
 function setSettings(changes = {}) {
@@ -603,13 +922,13 @@ function refreshBrowserPresence() {
   return work;
 }
 
-async function fetchWatchedStats(url) {
+async function fetchWatchedStats(url, options = {}) {
   const controller = new AbortController();
   activeFetches.add(controller);
   const timeout = setTimeout(() => controller.abort(new DOMException("SignalStart check timed out.", "TimeoutError")),
     SIGNAL_FETCH_TIMEOUT);
   try {
-    return await fetchSignalStats(url, { signal: controller.signal });
+    return await fetchSignalStats(url, { ...options, signal: controller.signal });
   } catch (error) {
     throw controller.signal.aborted ? controller.signal.reason : error;
   } finally {
@@ -625,11 +944,16 @@ function syncWatchingRuntime() {
       const minutes = pollMinutesFromSettings(settings);
       const alarm = await chrome.alarms.get(ALARM_NAME);
       if (!alarm || alarm.periodInMinutes !== minutes) {
-        await chrome.alarms.create(ALARM_NAME, { periodInMinutes: minutes });
+        const when = Date.now() + minutes * 60_000;
+        await chrome.alarms.create(ALARM_NAME, { when, periodInMinutes: minutes });
+        mt5PollDueAt = when;
+      } else if (Number.isFinite(alarm.scheduledTime)) {
+        mt5PollDueAt = Math.trunc(alarm.scheduledTime);
       }
       return;
     }
     await chrome.alarms.clear(ALARM_NAME);
+    mt5PollDueAt = 0;
     if (offscreenCreating) await offscreenCreating;
     if (await hasOffscreenDocument()) {
       await chrome.offscreen.closeDocument();
@@ -856,7 +1180,15 @@ function backfillMt5History(selected, now, pollMinutes) {
 
 function pollAll() {
   if (!pollingPromise) {
-    pollingPromise = runPollAll().finally(() => {
+    pollingPromise = runPollAll().then(async () => {
+      if (!mt5Bridge) return;
+      const { mt5Connection, monitoringPaused } = await getState();
+      if (monitoringPaused || !mt5SignalIds(mt5Connection).length) return;
+      const alarm = await chrome.alarms.get(ALARM_NAME);
+      if (Number.isFinite(alarm?.scheduledTime)) mt5PollDueAt = Math.trunc(alarm.scheduledTime);
+      mt5PollCompletedAt = Date.now();
+      await mt5Bridge.publish();
+    }).finally(() => {
       pollingPromise = null;
     });
   }
@@ -864,7 +1196,8 @@ function pollAll() {
 }
 
 async function runPollAll() {
-  const { signals, monitoringPaused } = await getState();
+  const { signals, monitoringPaused, mt5DirectionSignalIds } = await getState();
+  const directionIds = new Set(mt5DirectionSignalIds);
   if (monitoringPaused) return;
   const watched = enabledSignals(signals);
   if (!watched.length) {
@@ -874,20 +1207,107 @@ async function runPollAll() {
   }
   for (let index = 0; index < watched.length; index += 3) {
     if ((await getState()).monitoringPaused) break;
-    await Promise.all(watched.slice(index, index + 3).map(pollSignal));
+    await Promise.all(watched.slice(index, index + 3).map(signal => pollSignal(signal, directionIds.has(signal.id))));
   }
 }
 
-async function pollSignal(signal) {
+function directionBasketKey(rows) {
+  return JSON.stringify(rows.map(row => row.key).sort());
+}
+
+function directionBasketSymbol(rows) {
+  const symbol = rows?.[0]?.symbol.toUpperCase();
+  if (!symbol || !rows.every(row => row.group && row.symbol.toUpperCase() === symbol)) return "";
+  const visibleSides = new Set(rows.map(row => row.side).filter(Boolean));
+  return visibleSides.size <= 1 ? symbol : "";
+}
+
+function addedDirectionRows(rows, previousKeys, previousCount) {
+  if (previousKeys.length !== previousCount || rows.length <= previousCount) return null;
+  const remaining = new Map();
+  for (const key of previousKeys) remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  const added = [];
+  for (const row of rows) {
+    const count = remaining.get(row.group);
+    if (count === 1) remaining.delete(row.group);
+    else if (count > 1) remaining.set(row.group, count - 1);
+    else added.push(row);
+  }
+  return remaining.size ? null : added;
+}
+
+async function panelDirectionSample(stats, at) {
+  if (!stats.openTrades || !Number.isFinite(stats.floatingValue)) return null;
+  const rows = validateCopyRows(stats.copyRows, stats.openTrades);
+  const symbol = directionBasketSymbol(rows);
+  if (!symbol) return null;
+  const [row] = rows;
+  const groups = rows.map(item => item.group).sort();
+  let key = row.key;
+  if (rows.length > 1) {
+    const members = directionBasketKey(rows);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(members));
+    key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return { at, symbol, key, groups, pl: stats.floatingValue };
+}
+
+function observePolledCount(signal, stats, settings, at, expected) {
+  const count = expected?.openTrades ?? stats.openTrades;
+  const openingAt = Number.isSafeInteger(signal.openTrades) && count > signal.openTrades
+    ? Math.floor(expected?.openTradesSampleAt ?? at) : 0;
+  const previousAt = signal.openTradesSampleAt ?? signal.sampleAt;
+  const maxAge = Math.max(previousTradeCountAgeMinutes(settings.maxPreviousTradeCountAgeMinutes) * 60_000,
+    pollMinutesFromSettings(settings) * 60_000 + MT5_DELIVERY_GRACE_MS);
+  const opening = openingAt && Number.isFinite(previousAt) &&
+    openingAt > previousAt && openingAt - previousAt <= maxAge;
+  const previousKeys = signal.openTradeKeys?.length === signal.openTrades ? signal.openTradeKeys : [];
+  return observePolledTrade(signal, stats, at, {
+    previousSampleAt: opening ? previousAt : 0, previousKeys, openingAt, expected
+  }).catch(console.warn);
+}
+
+async function recheckMt5Opening(signal, updated, settings) {
+  const openingAt = Math.floor(updated.openTradesSampleAt);
+  try {
+    if (!(await getState()).mt5DirectionSignalIds.includes(signal.id)) return;
+    if (Date.now() - openingAt >= COPY_SOURCE_TIMEOUT) {
+      await observePolledCount(signal, {}, settings, observationTime(), updated);
+      return;
+    }
+    // Confirm the opening before the next scheduled poll can replace its baseline.
+    const stats = await fetchWatchedStats(signal.url, { includeCopyRows: true, includeHistory: false });
+    await observePolledCount(signal, stats, settings, observationTime(), updated);
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    await serializeTradeCopy(async () => {
+      const state = await getState();
+      if (state.mt5DirectionSignalIds.includes(signal.id))
+        await recordEstimateNote(state, signal.id, openingAt, `Estimate skipped. Could not refresh the opening. ${error.message}`);
+    }).catch(console.warn);
+  }
+}
+
+async function pollSignal(signal, monitorTrade) {
   const startedAt = observationTime();
   try {
-    const stats = await fetchWatchedStats(signal.url);
+    const stats = await fetchWatchedStats(signal.url, { includeCopyRows: monitorTrade });
+    const panelSample = monitorTrade ? await panelDirectionSample(stats, Date.now()) : null;
     await updateSignals((currentSignals, settings, afterSave, paused) => {
       if (paused) return { save: false };
       const current = currentSignals[signal.id];
       if (!current || current.enabled === false) return { save: false };
       const updated = applyStats(current, stats, settings, "poll", afterSave, startedAt);
       if (!updated) return { save: false };
+      if (monitorTrade && updated.openTradesSampleAt === startedAt) {
+        updated.panelDirection = updated.floatingSampleAt === startedAt ? panelSample : null;
+        const notificationTasks = afterSave.splice(0);
+        afterSave.push(() => Promise.all([
+          observePolledCount(current, stats, settings, startedAt).then(status =>
+            status === "incomplete" && recheckMt5Opening(current, updated, settings)),
+          ...notificationTasks.map(task => task())
+        ]));
+      }
       currentSignals[signal.id] = updated;
       return { save: true };
     });
@@ -903,6 +1323,7 @@ async function pollSignal(signal) {
       currentSignals[signal.id] = {
         ...current,
         error: error.message || "Poll failed",
+        panelDirection: null,
         lastCheckedAt: Date.now()
       };
       return { save: true };
@@ -973,7 +1394,7 @@ async function removeSignal(id) {
     if (selected.includes(id)) {
       const signalIds = selected.filter(selectedId => selectedId !== id);
       const { copyTrades } = mt5Connection;
-      updates.mt5Connection = { signalIds, checkMinutes: mt5CheckMinutes(mt5Connection), ...(signalIds.length && copyTrades ? { copyTrades: true, armId: mt5Connection.armId } : {}) };
+      updates.mt5Connection = { signalIds, ...(signalIds.length && copyTrades ? { copyTrades: true, armId: mt5Connection.armId } : {}) };
       updates.mt5Trades = resetCopySources(new Set([id]), mt5Trades);
     }
     await updateSignals(currentSignals => {
@@ -1011,6 +1432,10 @@ async function handleLiveStats(payload) {
     if (!signal || signal.enabled === false) return { save: false };
     const updated = applyStats(signal, payload, settings, "live", afterSave);
     if (!updated) return { save: false };
+    if (mt5Bridge && Number.isSafeInteger(signal.openTrades) && updated.openTrades > signal.openTrades) {
+      const notifications = afterSave.splice(0);
+      afterSave.push(() => Promise.all([recheckMt5Opening(signal, updated, settings), ...notifications.map(task => task())]));
+    }
     signals[parsed.id] = updated;
     return { save: true };
   });
@@ -1027,11 +1452,11 @@ async function bootstrap({ persistDefaults = false, poll = true } = {}) {
     await syncWatchingRuntime();
     if (mt5Bridge) {
       const state = await getState();
-      await syncMt5ReceiptAlarm(state.mt5Trades?.orders || [], mt5CheckMinutes(state.mt5Connection));
+      await syncMt5ReceiptAlarm(state.mt5Trades?.orders || [], pollMinutesFromSettings(state.settings));
       if (!poll && !state.monitoringPaused) {
         backfillMt5History(mt5SelectedSignals(state), Date.now(), pollMinutesFromSettings(state.settings));
       }
-      if (poll || state.mt5Trades?.orders?.length) await mt5Bridge.publish();
+      if (poll || mt5SignalIds(state.mt5Connection).length) await mt5Bridge.publish();
     }
     if (poll && enabledSignals(signals).length) {
       await pollAll();
@@ -1075,10 +1500,10 @@ chrome.windows.onCreated.addListener(() => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME) pollAll();
+  if (alarm.name === ALARM_NAME) void pollAll().catch(console.warn);
   else if (alarm.name === MT5_RECEIPT_ALARM && mt5Bridge) {
-    void getState().then(async ({ mt5Connection, mt5Trades }) => {
-      await syncMt5ReceiptAlarm(mt5Trades?.orders || [], mt5CheckMinutes(mt5Connection));
+    void getState().then(async ({ settings, mt5Trades }) => {
+      await syncMt5ReceiptAlarm(mt5Trades?.orders || [], pollMinutesFromSettings(settings));
       await mt5Bridge.publish();
     }).catch(console.warn);
   }
@@ -1110,7 +1535,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return respond(getState());
     case "RESUME_MONITORING":
       return respond(refreshBrowserPresence().then(async () => {
-        if (sender.url === POPUP_URL) await mt5Bridge?.publish();
+        if (sender.url === POPUP_URL && mt5Bridge) {
+          await mt5Bridge.publish();
+          // Publishing queues receipt reconciliation. Let it commit before the popup reads the results.
+          await copyQueue;
+        }
         return { ok: true };
       }));
     case "CHECK_FOR_UPDATE":
@@ -1127,7 +1556,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "SAVE_SETTINGS":
       return respond(setSettings(message.settings).then(async () => {
         await syncWatchingRuntime();
-        if (mt5Bridge) void mt5Bridge.publish();
+        if (mt5Bridge) {
+          const { settings, mt5Trades } = await getState();
+          await syncMt5ReceiptAlarm(mt5Trades?.orders || [], pollMinutesFromSettings(settings));
+          void mt5Bridge.publish();
+        }
         return { ok: true };
       }));
     case "POLL_NOW":
@@ -1203,23 +1636,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.tabs?.onRemoved?.addListener(tabId => {
   if (!mt5Bridge) return;
-  if (directionSource?.tabId === tabId) {
-    void serializeTradeCopy(async () => {
-      if (directionSource?.tabId !== tabId || directionSource.samples.at(-1)?.count === -1) return;
-      const at = Math.max(Date.now(), directionSource.lastAt + 1);
-      directionSource.samples = [...directionSource.samples, { at, sourceAt: 0, count: -1, pl: 0, key: "-", symbol: "-" }]
-        .slice(-DIRECTION_SAMPLE_LIMIT);
-      directionSource.lastAt = at;
-      void mt5Bridge.publish().catch(console.warn);
-    }).catch(console.warn);
-  }
-  if (![...copySources.values()].some(source => source.tabId === tabId)) return;
+  if (![...directionSources.values(), ...copySources.values()].some(source => source.tabId === tabId)) return;
   void serializeTradeCopy(async () => {
-    const { mt5Trades } = await getState();
+    for (const [id, source] of directionSources) {
+      if (source.tabId === tabId) directionSources.delete(id);
+    }
     const ids = new Set([...copySources].filter(([, source]) => source.tabId === tabId).map(([id]) => id));
-    if (!ids.size) return;
-    await chrome.storage.local.set({ mt5Trades: resetCopySources(ids, mt5Trades) });
-    void mt5Bridge.publish();
+    if (ids.size) {
+      const { mt5Trades } = await getState();
+      await chrome.storage.local.set({ mt5Trades: resetCopySources(ids, mt5Trades) });
+    }
+    void mt5Bridge.publish().catch(console.warn);
   });
 });
 

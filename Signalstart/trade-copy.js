@@ -59,20 +59,61 @@ export function newCopyRows(previous, current) {
   return [...newRows.values()];
 }
 
-export function sortNewTrades(rows) {
+export function orderNewTrades(rows) {
+  if (rows.length < 2) return { byOpening: rows, newestFirst: rows };
   const dated = rows.map(row => {
-    const match = row.group.match(/^\["(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?",/);
+    const match = row.group.match(/^\["(\d{1,2})[./](\d{1,2})[./](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?",/);
     return { row, at: match ? Date.UTC(+match[3], +match[2] - 1, +match[1], +(match[4] || 0),
       +(match[5] || 0), +(match[6] || 0)) : null };
   });
-  return dated.every(entry => entry.at !== null) ? dated.sort((a, b) => a.at - b.at).map(entry => entry.row) : rows;
+  if (dated.some(entry => entry.at === null)) return { byOpening: rows, newestFirst: rows };
+  // Trade Index counts forward by opening time. Delivery gives newer openings priority.
+  const byOpening = dated.sort((a, b) => a.at - b.at).map(entry => entry.row);
+  const newestFirst = dated.sort((a, b) => b.at - a.at).map(entry => entry.row);
+  return { byOpening, newestFirst };
+}
+
+async function copyId(value) {
+  const input = new TextEncoder().encode(value);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
+  return [...digest.slice(0, 14)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function copyCloseGroup(signalId, group) {
+  try {
+    const [date, symbol] = JSON.parse(group);
+    if (typeof date !== "string" || !/^[0-9/:. -]{4,35}$/.test(date) ||
+        !globalThis.SignalStartTradeReader.validSymbol(symbol) || symbol !== symbol.toUpperCase()) return;
+    return copyId(`close|${signalId}|${date}|${symbol}`);
+  } catch {}
+}
+
+export function missingCopyRow(row, previous, current) {
+  if (previous.filter(other => other.key === row.key).length !== 1 ||
+      current.some(other => other.key === row.key)) return false;
+  const peers = current.filter(other => other.group && other.group === row.group);
+  if (row.ticket && current.every(other => other.ticket)) return true;
+  if (!row.group || current.some(other => !other.group && !other.ticket)) return false;
+  if (!peers.length) return true;
+  // A row can gain or lose a ticket or reveal more columns without closing.
+  return row.precise && peers.every(other => other.precise &&
+    other.fallback !== row.fallback && previous.some(known => known.key === other.key));
+}
+
+export function copyCloseCandidates(previous, current) {
+  const rows = previous.filter(row => missingCopyRow(row, previous, current));
+  const groups = new Set(previous.map(row => row.group).filter(Boolean));
+  // An incomplete identity could belong to any group. Wait for a complete table.
+  for (const row of current) {
+    if (!row.group) return { rows, groups: [] };
+    groups.delete(row.group);
+  }
+  return { rows, groups: [...groups] };
 }
 
 export async function copyOrder(signalId, row, at) {
-  const input = new TextEncoder().encode(JSON.stringify([signalId, row.key]));
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
   // Keep the full identity in the bridge and the EA's durable receipt.
-  const id = [...digest.slice(0, 14)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  const id = await copyId(JSON.stringify([signalId, row.key]));
   const { symbol, side, lots, sl, tp, reason } = row;
   return { id, signalId, at, symbol, side, lots, sl, tp, status: reason ? "skipped" : "detected", reason };
 }

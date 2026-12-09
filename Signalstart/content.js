@@ -22,7 +22,9 @@
   let copyReport;
   let copyTable;
   let lastCopyReportAt = 0;
+  let lastCopySourceAt;
   let sourceSample;
+  let providerCaption;
 
   ui.button.addEventListener("click", async () => {
     if (contextInvalidated) {
@@ -151,7 +153,7 @@
       if (revision !== stateRevision) return refreshWatchState();
       monitoringPaused = state?.monitoringPaused || "";
       const directionWasSelected = directionSelected;
-      directionSelected = state?.mt5DirectionSignalId === parsed.id;
+      directionSelected = state?.mt5DirectionSignalIds?.includes(parsed.id) === true;
       copySelected = directionSelected || isCopySelected(state?.mt5Connection);
       if (!directionSelected) lastDirectionReport = undefined;
       watchedSignal = state?.signals?.[parsed.id];
@@ -209,15 +211,31 @@
     lastCopyReportAt = 0;
   }
 
+  function updateCaption() {
+    if (providerCaption?.isConnected) return providerCaption;
+    const statistics = document.getElementById("advanceStatisticsTabs")?.closest?.(".portlet");
+    if (statistics) {
+      providerCaption = statistics.querySelector(":scope > .portlet-title .caption.pull-right .caption-helper");
+      return providerCaption;
+    }
+    // Older layouts can have a single age caption without the statistics container.
+    const captions = [...document.querySelectorAll(".caption-helper")].filter(caption =>
+      caption.querySelector?.("time[datetime]") ||
+      /^(?:just now|(?:an?|\d+) (?:second|minute|hour|day)s? ago)$/i.test(caption.textContent.trim()));
+    return captions.length === 1 ? captions[0] : null;
+  }
+
   function reportCopyRows() {
     if (!watching || !copySelected || !runtimeAvailable()) return;
     const capturedAt = performance.timeOrigin + performance.now();
-    if (!copyRowsDirty && capturedAt - lastCopyReportAt < 4900) return;
     const reader = globalThis.SignalStartTradeReader;
-    const sample = reader.sourceSample(document.querySelector(".caption-helper"), capturedAt, sourceSample);
+    const sample = reader.sourceSample(updateCaption(), capturedAt, sourceSample);
     // Retain the last relative anchor when the caption temporarily disappears.
     if (sample) sourceSample = sample;
     const online = globalThis.navigator?.onLine !== false;
+    const sourceAt = online ? sample?.at : null;
+    if (!copyRowsDirty && sourceAt === lastCopySourceAt && capturedAt - lastCopyReportAt < 4900) return;
+    lastCopySourceAt = sourceAt;
     if (copyRowsDirty) {
       const count = reader.openTradeCount(tradesNode?.isConnected ? tradesNode.textContent : null);
       copyTable = document.getElementById("openTradesListData");
@@ -226,7 +244,7 @@
     }
     lastCopyReportAt = capturedAt;
     void sendMessage({ type: "LIVE_MT5_TRADES",
-      payload: { url: location.href, ...copyReport, capturedAt, sourceAt: online ? sample?.at : null, online } })
+      payload: { url: location.href, ...copyReport, capturedAt, sourceAt, online } })
       .catch(() => {});
   }
 
@@ -235,7 +253,7 @@
     observer = new MutationObserver((mutations) => {
       if (!runtimeAvailable()) return;
       const table = document.getElementById("openTradesListData");
-      const caption = document.querySelector(".caption-helper");
+      const caption = updateCaption();
       const affected = (target, root) => root && (root.isConnected === false || root === target ||
         root.contains?.(target) || target.contains?.(root) || !root.contains);
       const relevant = mutations.filter(({ target }) => !ui.root.contains(target));
@@ -278,13 +296,15 @@
     const capturedAt = stats?.capturedAt ?? (performance.timeOrigin + performance.now());
     const online = globalThis.navigator?.onLine !== false;
     const sample = globalThis.SignalStartTradeReader.sourceSample(
-      document.querySelector(".caption-helper"), capturedAt, sourceSample);
+      updateCaption(), capturedAt, sourceSample);
     if (sample) sourceSample = sample;
     const sourceAt = online && sample && capturedAt - sample.at < 30_000 ? sample.at : null;
     const key = stats?.openTradeKeys?.length === 1 ? stats.openTradeKeys[0] : null;
     const count = stats?.openTrades;
     const pl = stats?.floatingValue;
-    const report = JSON.stringify([sourceAt, count, key, pl]);
+    const row = copyReport?.rows?.length === 1 ? copyReport.rows[0] : null;
+    const rowIdentity = row?.ticket || row?.fallback;
+    const report = JSON.stringify([sourceAt, count, key, pl, rowIdentity]);
     if (lastDirectionReport === report) return;
     lastDirectionReport = report;
     void sendMessage({ type: "LIVE_MT5_DIRECTION",
@@ -350,7 +370,7 @@
     );
     const openTrades = tradeReader.openTradeCount(tradesNode?.textContent);
     if (value == null && openTrades == null) return null;
-    const freshness = document.querySelector(".caption-helper")?.textContent?.trim() || null;
+    const freshness = updateCaption()?.textContent?.trim() || null;
 
     return {
       url: location.href,

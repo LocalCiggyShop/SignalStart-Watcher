@@ -96,6 +96,18 @@ test("uses the build title in the panel heading and window title", () => {
   assert.equal(document.title, "SignalStart Watcher (dev)");
 });
 
+test("the previous trade count age defaults to 10 minutes and saves higher values", async () => {
+  const input = element("maxPreviousTradeCountAgeMinutes");
+  assert.equal(input.value, "10");
+  input.value = "6";
+  await input.events.change();
+  assert.equal(input.value, "10");
+  assert.deepEqual(savedSettings.at(-1), { maxPreviousTradeCountAgeMinutes: 10 });
+  input.value = "18";
+  await input.events.change();
+  assert.deepEqual(savedSettings.at(-1), { maxPreviousTradeCountAgeMinutes: 18 });
+});
+
 test("Telegram setup pairs before enabling its independent switch", async () => {
   const toggle = element("telegramToggleBtn");
   const form = element("telegramForm");
@@ -265,15 +277,15 @@ test("master switch updates its accessible state and controls whether a test can
   assert.equal(testButton.disabled, false);
 });
 
-test("live statistics do not reset an interval while the user is editing it", () => {
-  element("changePercent").value = "12";
+test("live statistics do not reset the previous trade count age while the user is editing it", () => {
+  element("maxPreviousTradeCountAgeMinutes").value = "12";
   storageChanged({ signals: { newValue: {} } }, "local");
-  assert.equal(element("changePercent").value, "12");
+  assert.equal(element("maxPreviousTradeCountAgeMinutes").value, "12");
 });
 
 test("MT5 starts empty and requires another manual choice after a folder fails", async context => {
   const manifest = chrome.runtime.getManifest();
-  context.mock.method(chrome.runtime, "getManifest", () => ({ ...manifest, name: "SignalStart Floating PL Watcher", version: "1.5.12" }));
+  context.mock.method(chrome.runtime, "getManifest", () => ({ ...manifest, name: "SignalStart Floating PL Watcher", version: "1.5.14" }));
   const sendMessage = chrome.runtime.sendMessage;
   const folders = new Map();
   let currentTab = { id: 1 };
@@ -359,7 +371,7 @@ test("MT5 starts empty and requires another manual choice after a folder fails",
   const choose = element("mt5ChooseFolder");
   const location = element("mt5FolderLocation");
   assert.equal(element("mt5DownloadLink").href,
-    "https://github.com/LocalCiggyShop/SignalStart-Watcher/releases/download/v1.5.12/SignalStart-MT5-v1.0.1.zip");
+    "https://github.com/LocalCiggyShop/SignalStart-Watcher/releases/download/v1.5.14/SignalStart-MT5-v1.0.2.zip");
   assert.equal(location.textContent, "No trade folder selected");
   assert.equal(access.classList.contains("hidden"), true);
   assert.equal(restore.classList.contains("hidden"), true);
@@ -440,6 +452,74 @@ test("MT5 starts empty and requires another manual choice after a folder fails",
   assert.equal(choose.disabled, false);
   await choose.events.click();
   assert.deepEqual(starts, ["documents", "documents", "documents", customFolder]);
+});
+
+test("the watchlist and settings open while MT5 checks its folder and results", { timeout: 3000 }, async context => {
+  const manifest = chrome.runtime.getManifest();
+  context.mock.method(chrome.runtime, "getManifest", () => ({ ...manifest, name: "SignalStart Floating PL Watcher" }));
+  const sendMessage = chrome.runtime.sendMessage;
+  let finish;
+  let resume = new Promise(resolve => { finish = resolve; });
+  context.mock.method(chrome.runtime, "sendMessage", message =>
+    message.type === "RESUME_MONITORING" ? resume : sendMessage(message));
+
+  const previous = structuredClone(popupState);
+  const previousCreateElement = document.createElement;
+  const list = element("signalList");
+  const results = element("mt5TradeResults");
+  let renderedResults;
+  const rendered = new Promise(resolve => { list.appendChild = resolve; });
+  context.mock.method(results, "replaceChildren", (...rows) => { renderedResults = rows; });
+  let node = 0;
+  document.createElement = () => {
+    const row = element(`startup-test-${node++}`);
+    row.querySelector = selector => element(`startup-test-${node++}-${selector}`);
+    return row;
+  };
+  popupState.settings.maxPreviousTradeCountAgeMinutes = 15;
+  popupState.signals = { "123": { id: "123", name: "Example signal", floatingValue: 12, floatingDisplay: "$12.00" } };
+  popupState.mt5Status = { state: "ready" };
+  popupState.mt5Trades = { orders: [{ signalId: "123", status: "sent", symbol: "AUDCAD" }] };
+
+  context.after(() => {
+    delete list.appendChild;
+    document.createElement = previousCreateElement;
+    delete popupState.mt5Status;
+    delete popupState.mt5Trades;
+    Object.assign(popupState, previous);
+  });
+
+  const opening = import("../popup.js?mt5-split-startup");
+  try {
+    await rendered;
+    assert.equal(element("watchCount").textContent, "1 active");
+    assert.equal(element("maxPreviousTradeCountAgeMinutes").value, "15");
+    assert.match(element("mt5Status").textContent, /Loading MT5 connection/);
+    assert.equal(element("mt5ResultsLoading").classList.contains("hidden"), false);
+    assert.equal(element("mt5Sources").disabled, true);
+    assert.equal(element("mt5ChooseFolder").disabled, true);
+    assert.equal(renderedResults, undefined, "cached MT5 results do not appear before reconciliation");
+    element("maxPreviousTradeCountAgeMinutes").value = "20";
+    popupState.mt5Trades.orders[0].status = "filled";
+    storageChanged({ mt5Trades: { newValue: popupState.mt5Trades } }, "local");
+    assert.equal(renderedResults, undefined, "results remain loading until the initial check completes");
+  } finally {
+    finish({ ok: true });
+    await opening;
+  }
+
+  assert.equal(element("maxPreviousTradeCountAgeMinutes").value, "20", "completing the MT5 check preserves an in-progress edit");
+  assert.match(element("mt5Status").textContent, /Folder connected/);
+  assert.equal(element("mt5ResultsLoading").classList.contains("hidden"), true);
+  assert.equal(results.attributes["aria-busy"], "false");
+  assert.equal(element("mt5Sources").disabled, false);
+  assert.match(renderedResults[0].textContent, /Example signal · Filled · AUDCAD/);
+
+  resume = Promise.resolve({ error: "The trade folder could not be read." });
+  await import("../popup.js?mt5-startup-error");
+  assert.equal(element("mt5Status").textContent, "The trade folder could not be read.");
+  assert.equal(element("mt5ResultsLoading").classList.contains("hidden"), true);
+  assert.equal(element("watchCount").textContent, "1 active");
 });
 
 test("the watchlist toggle restores its last state when the popup reopens", async context => {

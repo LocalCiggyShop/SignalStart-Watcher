@@ -12,6 +12,16 @@ string panel_signals_revision="";
 bool panel_signals_available=false;
 long panel_signals_written_at=0;
 
+struct PanelTradeIndex
+{
+   string signal_id,symbol;
+   long index;
+};
+
+PanelTradeIndex panel_trade_indices[];
+string panel_trade_indices_revision="";
+bool panel_trade_indices_available=false;
+
 bool ReadPanelSignals()
 {
    const string path=WriterSnapshot("signals");
@@ -70,5 +80,44 @@ bool ReadPanelSignals()
    }
    panel_signals_revision=revision;
    panel_signals_written_at=written_at;
+   return true;
+}
+
+bool ReadPanelTradeIndices()
+{
+   const string path=WriterSnapshot("indices");
+   if(path=="") return false;
+   const int file=FileOpen(path,FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE,0,CP_UTF8);
+   if(file==INVALID_HANDLE) return false;
+   string fields[];
+   const string header=FileReadString(file);
+   const string identity="SSI1\t"+(string)AccountInfoInteger(ACCOUNT_LOGIN)+"\t"+
+                         ReceiptText(AccountInfoString(ACCOUNT_SERVER))+"\t";
+   if(FileSize(file)>192000 || StringSplit(header,'\t',fields)!=5 || StringFind(header,identity)!=0 ||
+      StringLen(fields[3])!=36 || !CopyNumberField(fields[4]))
+   { FileClose(file); return false; }
+   const string revision=path+fields[3],end="END\t"+fields[3];
+   const long count=StringToInteger(fields[4]);
+   if(count<0 || count>4000) { FileClose(file); return false; }
+   if(revision==panel_trade_indices_revision) { FileClose(file); return true; }
+
+   PanelTradeIndex rows[];
+   ArrayResize(rows,(int)count);
+   for(int i=0;i<count;i++)
+   {
+      if(StringSplit(FileReadString(file),'\t',fields)!=3 || !CopyNumberField(fields[0]) || StringLen(fields[0])>19 ||
+         !ValidMapSymbol(fields[1]) || !CopyNumberField(fields[2]) || StringLen(fields[2])>16)
+      { FileClose(file); return false; }
+      rows[i].signal_id=fields[0]; rows[i].symbol=fields[1]; rows[i].index=StringToInteger(fields[2]);
+   }
+   const bool complete=FileReadString(file)==end && FileIsEnding(file);
+   FileClose(file);
+   if(!complete) return false;
+   if(!ArraySwap(panel_trade_indices,rows))
+   {
+      ArrayResize(panel_trade_indices,(int)count);
+      for(int i=0;i<count;i++) panel_trade_indices[i]=rows[i];
+   }
+   panel_trade_indices_revision=revision;
    return true;
 }

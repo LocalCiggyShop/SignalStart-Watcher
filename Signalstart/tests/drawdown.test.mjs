@@ -34,10 +34,11 @@ test("alerts once per crossing and rearms after recovery above the threshold", (
   assert.equal(evaluateAlert(stats(-90), stats(-100), settings).kind, "drawdown");
 });
 
-test("drawdown has priority over other PL alerts and ignores the change percentage filter", () => {
+test("drawdown keeps priority and old percentage settings no longer filter other P/L alerts", () => {
   const allAlerts = { alertOnDrawdown: true, drawdownAmount: 100, changePercent: 1000 };
   assert.equal(evaluateAlert(stats(0), stats(-100), allAlerts).kind, "drawdown");
   assert.equal(evaluateAlert(stats(-99.99), stats(-100), allAlerts).kind, "drawdown");
+  assert.equal(evaluateAlert(stats(-50), stats(-51), allAlerts).kind, "changed");
   assert.equal(evaluateAlert(stats(0), stats(-50), allAlerts).kind, "left-zero");
   assert.equal(evaluateAlert(stats(0), stats(-100), {}).kind, "left-zero");
 });

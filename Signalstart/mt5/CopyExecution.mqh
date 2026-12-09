@@ -1,6 +1,6 @@
 struct CopyOrder
 {
-   string id,signal_id,signal_name,symbol;
+   string id,signal_id,signal_name,symbol,close_group;
    bool estimated;
    long at,active_until,trade_index;
    int side;
@@ -14,6 +14,13 @@ struct CopyReceipt
    double filled,remaining;
 };
 
+string CopyOrderContext(const CopyOrder &order)
+{
+   return (order.estimated ? "Estimated order " : "Verified order ")+order.id+" | "+
+      (order.signal_name=="" ? "signal "+order.signal_id : order.signal_name+" (signal "+order.signal_id+")")+
+      " | "+(order.side>0 ? "Buy " : "Sell ")+order.symbol;
+}
+
 bool CopyIdValid(const string id)
 {
    if(StringLen(id)!=28) return false;
@@ -23,6 +30,7 @@ bool CopyIdValid(const string id)
 }
 
 const string copy_comment_alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const int copy_comment_name_offset=16;
 
 string CopyCommentTag(const string id)
 {
@@ -41,8 +49,9 @@ string CopyCommentTag(const string id)
 bool CopyPositionComment(const string comment)
 {
    if(StringFind(comment,"SS-")==0) return CopyIdValid(StringSubstr(comment,3,28));
-   if(StringFind(comment,"SS+")!=0 || StringLen(comment)<16 || StringGetCharacter(comment,15)!=' ') return false;
-   for(int i=3;i<15;i++)
+   if(StringFind(comment,"SS+")!=0 || StringLen(comment)<copy_comment_name_offset ||
+      StringGetCharacter(comment,copy_comment_name_offset-1)!=' ') return false;
+   for(int i=3;i<copy_comment_name_offset-1;i++)
       if(StringFind(copy_comment_alphabet,StringSubstr(comment,i,1))<0) return false;
    return true;
 }
@@ -84,11 +93,11 @@ bool CopyReceiptStatus(const string status)
       status=="partial" || status=="partial_closed" || status=="skipped" || status=="rejected";
 }
 
-bool CopyNumberField(const string field,const bool decimal=false)
+bool CopyNumberField(const string field,const bool decimal=false,const int decimal_places=8)
 {
    if(field=="") return false;
    const int point=decimal ? StringFind(field,".") : -1;
-   if(point==0 || point==StringLen(field)-1 || (point>=0 && StringLen(field)-point>9)) return false;
+   if(point==0 || point==StringLen(field)-1 || (point>=0 && StringLen(field)-point>decimal_places+1)) return false;
    for(int i=0;i<StringLen(field);i++)
    {
       const ushort c=StringGetCharacter(field,i);
@@ -112,6 +121,7 @@ bool SaveReceipt(const int file,const CopyReceipt &receipt)
 bool ReadReceipt(const int file,CopyReceipt &receipt)
 {
    string fields[];
+   bool found=false;
    while(!FileIsEnding(file))
    {
       const int count=StringSplit(FileReadString(file),'\t',fields);
@@ -123,8 +133,9 @@ bool ReadReceipt(const int file,CopyReceipt &receipt)
       receipt.reason=fields[3]; receipt.account=fields[4]; receipt.server=fields[5]; receipt.magic=fields[6];
       receipt.filled=count==9 ? StringToDouble(fields[7]) : 0;
       receipt.remaining=count==9 ? StringToDouble(fields[8]) : 0;
+      found=true;
    }
-   return receipt.status!="";
+   return found;
 }
 
 bool SymbolHasAffix(const string symbol,const string base)
@@ -227,21 +238,34 @@ string CalculateCopyTakeProfit(const CopyOrder &order,const string symbol,const 
    return "";
 }
 
+bool EstimateHasConflictingPosition(const CopyOrder &order,const string symbol)
+{
+   const ENUM_POSITION_TYPE side=order.side>0 ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+   const string name=StringSubstr(CopyOrderComment(order),copy_comment_name_offset);
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      if(PositionGetTicket(i)==0 || PositionGetString(POSITION_SYMBOL)!=symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC)!=MagicNumber || PositionGetInteger(POSITION_TYPE)!=side) return true;
+      const string comment=PositionGetString(POSITION_COMMENT);
+      if(StringFind(comment,"SS+")!=0 || !CopyPositionComment(comment) ||
+         StringSubstr(comment,copy_comment_name_offset)!=name) return true;
+   }
+   return false;
+}
+
 string CopySkipReason(CopyOrder &order,const string symbol,bool &basket_tp)
 {
    const string blocked=TradingBlockReason();
    if(blocked!="") return blocked;
    if(symbol=="") return "No unambiguous broker symbol matches "+order.symbol;
    if(!SymbolSelect(symbol,true) || !CopySideAllowed(symbol,order.side)) return "Broker symbol does not accept this side";
-   if(!order.estimated &&
-      ((estimate_auto_trade && order.signal_id==estimate_signal_id) ||
-       (order.signal_id==previous_estimate_signal_id && order.at<=estimate_mode_changed_at)))
-      return "The chart's estimated trading mode changed or controls this signal.";
 
    const bool netting=AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING;
    if(order.estimated || netting)
    {
-      if((netting || !calculate_tp) && PositionSelect(symbol)) return "A position already exists on "+symbol;
+      if(netting && PositionSelect(symbol)) return "A position already exists on "+symbol;
+      if(!netting && !calculate_tp && EstimateHasConflictingPosition(order,symbol))
+         return "An existing position on "+symbol+" does not match this signal and side.";
       for(int i=0;i<OrdersTotal();i++)
          if(OrderGetTicket(i)>0 && OrderGetString(ORDER_SYMBOL)==symbol) return "An order already exists on "+symbol;
    }
@@ -258,18 +282,18 @@ string CopySkipReason(CopyOrder &order,const string symbol,bool &basket_tp)
    if(point<=0 || step<=0) return "Broker price step is unavailable for "+symbol;
    if(order.estimated)
    {
-      order.sl=StopPriceFromPoints(entry,-order.side*EstimateStopLossPoints*point,step);
-      if(order.sl<=0) return "Could not price the configured stop loss for the estimated order.";
+      order.sl=EstimatedStopPrice(order.side,entry,EstimateStopLossPoints,point,step);
+      if(EstimateStopLossPoints>0 && order.sl<=0) return "Could not price the configured stop loss for the estimated order.";
    }
-   if(calculate_tp)
+   if(take_profit_points==0) order.tp=0;
+   else if(calculate_tp)
    {
       const string error=CalculateCopyTakeProfit(order,symbol,tick,step,order.tp,basket_tp);
       if(error!="") return error;
    }
-   const int points=take_profit_points>0 ? take_profit_points : order.estimated ? EstimateTakeProfitPoints : 0;
-   if(!basket_tp && points>0)
+   if(!basket_tp && take_profit_points>0)
    {
-      order.tp=StopPriceFromPoints(entry,order.side*points*point,step);
+      order.tp=StopPriceFromPoints(entry,order.side*take_profit_points*point,step);
       if(order.tp<=0 || (order.side>0 ? order.tp<=entry : order.tp>=entry))
          return "TakeProfit (Points) must put TP beyond the entry on "+symbol;
    }
@@ -301,8 +325,10 @@ void SubmitCopy(const CopyOrder &order,const string symbol,CopyReceipt &receipt)
    const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
    const double sl=NormalizeDouble(order.sl,digits),tp=NormalizeDouble(order.tp,digits);
    const string comment=CopyOrderComment(order);
+   ResetLastError();
    if(order.side>0) trade.Buy(order.lots,symbol,0,sl,tp,comment);
    else trade.Sell(order.lots,symbol,0,sl,tp,comment);
+   const int error=GetLastError();
    const uint code=trade.ResultRetcode();
    receipt.order=trade.ResultOrder();
    receipt.ticket=trade.ResultDeal();
@@ -331,8 +357,10 @@ void SubmitCopy(const CopyOrder &order,const string symbol,CopyReceipt &receipt)
    else
    {
       receipt.status="review";
-      receipt.reason="Unconfirmed broker result ("+(string)code+"). Check order history.";
+      receipt.reason="Unconfirmed broker result. "+trade.ResultRetcodeDescription()+". Check order history.";
    }
+   receipt.reason+=" | broker retcode "+(string)code;
+   if(error!=0) receipt.reason+=" | MT5 error "+(string)error;
 }
 
 void ReconcileCopy(const CopyOrder &order,CopyReceipt &receipt)
@@ -409,35 +437,61 @@ string CopyReceiptDirectory(const string account,const string server)
 {
    uchar data[],key[],digest[];
    StringToCharArray(server,data,0,WHOLE_ARRAY,CP_UTF8);
-   if(CryptEncode(CRYPT_HASH_SHA256,data,key,digest)!=32) return "";
+   ResetLastError();
+   if(CryptEncode(CRYPT_HASH_SHA256,data,key,digest)!=32)
+   {
+      LogBridgeIssue("Receipt storage","Could not derive the account receipt directory.",GetLastError());
+      return "";
+   }
    string directory="SignalStartBridge\\receipts-v2\\"+account+"-";
    for(int i=0;i<ArraySize(digest);i++) directory+=StringFormat("%02x",digest[i]);
    return directory;
 }
 
-bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool allow_submit,
+bool RecordEstimatedCloseGroup(const string directory,const CopyOrder &order)
+{
+   if(!order.estimated || order.close_group=="") return true;
+   const int file=FileOpen(directory+"\\estimate-"+order.close_group+".tsv",
+      FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON,0,CP_UTF8);
+   if(file==INVALID_HANDLE) return false;
+   ResetLastError();
+   const bool saved=FileSeek(file,0,SEEK_END) && FileWriteString(file,order.id+"\t"+(string)order.at+"\r\n")>0;
+   FileFlush(file);
+   const int error=GetLastError();
+   FileClose(file);
+   return saved && error==0;
+}
+
+bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool allow_submit,const int threshold,
                       const string account,const string server,const string directory)
 {
    const string legacy="SignalStartBridge\\receipts\\"+order.id+".tsv";
    const string path=directory+"\\"+order.id+".tsv";
    const bool fresh=allow_submit && order.active_until>NowMs();
-   if(!fresh && !FileIsExist(path,FILE_COMMON) && !FileIsExist(legacy,FILE_COMMON)) return false;
+   if(!fresh && !FileIsExist(path,FILE_COMMON) && !FileIsExist(legacy,FILE_COMMON))
+   {
+      if(order.active_until>0 && order.active_until<=NowMs())
+         LogBridgeIssue(CopyOrderContext(order),"Authorization expired before the EA could submit the order.");
+      return false;
+   }
+   ResetLastError();
    const int file=FileOpen(path,FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ,0,CP_UTF8);
-   if(file==INVALID_HANDLE) return false;
+   if(file==INVALID_HANDLE) { LogBridgeIssue(CopyOrderContext(order),"Could not open the order receipt.",GetLastError()); return false; }
    bool recorded=ReadReceipt(file,receipt);
    if(!recorded && FileSize(file)==0 && FileIsExist(legacy,FILE_COMMON))
    {
+      ResetLastError();
       const int old=FileOpen(legacy,FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ,0,CP_UTF8);
-      if(old==INVALID_HANDLE) { FileClose(file); return false; }
+      if(old==INVALID_HANDLE) { LogBridgeIssue(CopyOrderContext(order),"Could not open the legacy receipt.",GetLastError()); FileClose(file); return false; }
       CopyReceipt previous;
       const bool valid=ReadReceipt(old,previous);
       const bool empty=FileSize(old)==0;
       FileClose(old);
-      if(!valid && !empty) { FileClose(file); return false; }
+      if(!valid && !empty) { LogBridgeIssue(CopyOrderContext(order),"The legacy receipt is invalid."); FileClose(file); return false; }
       if(valid && previous.account==account && previous.server==server)
       {
          receipt=previous;
-         if(!SaveReceipt(file,receipt)) { FileClose(file); return false; }
+         if(!SaveReceipt(file,receipt)) { LogBridgeIssue(CopyOrderContext(order),"Could not migrate the legacy receipt.",GetLastError()); FileClose(file); return false; }
          recorded=true;
       }
    }
@@ -445,6 +499,7 @@ bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool all
    {
       if(receipt.account!=account || receipt.server!=server)
       {
+         LogBridgeIssue(CopyOrderContext(order),"The receipt belongs to a different receiving account.");
          FileClose(file);
          return false;
       }
@@ -455,21 +510,33 @@ bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool all
          CopyReceipt before=receipt;
          ReconcileCopy(order,receipt);
          if((before.status!=receipt.status || before.ticket!=receipt.ticket || before.order!=receipt.order ||
-             before.reason!=receipt.reason || before.filled!=receipt.filled || before.remaining!=receipt.remaining) &&
-            !SaveReceipt(file,receipt)) receipt=before;
+             before.reason!=receipt.reason || before.filled!=receipt.filled || before.remaining!=receipt.remaining))
+         {
+            if(SaveReceipt(file,receipt)) Print("SignalStart ",CopyOrderContext(order)," | ",receipt.status," | ",receipt.reason);
+            else
+            {
+               LogBridgeIssue(CopyOrderContext(order),"Could not persist the reconciled broker result.",GetLastError());
+               receipt=before;
+            }
+         }
       }
       FileClose(file);
       return true;
    }
-   if(!fresh || FileSize(file)>0) { FileClose(file); return false; }
+   if(!fresh || FileSize(file)>0)
+   {
+      if(FileSize(file)>0) LogBridgeIssue(CopyOrderContext(order),"The order receipt is invalid. Check broker history before trading this entry.");
+      FileClose(file);
+      return false;
+   }
    receipt.account=account; receipt.server=server; receipt.magic=(string)MagicNumber;
    receipt.ticket=0; receipt.order=0; receipt.filled=0; receipt.remaining=order.lots;
    CopyOrder prepared=order;
    string symbol="";
    bool basket_tp=false;
-   if(!TradeIndexAllows(order.trade_index))
-      receipt.reason=order.trade_index>0 ? "Source trade "+(string)order.trade_index+" is below Trade Index "+(string)trade_index+"."
-                                         : "Source trade index is unavailable.";
+   if(!TradeIndexAllows(order.trade_index,threshold))
+      receipt.reason=order.trade_index>0 ? order.symbol+" trade "+(string)order.trade_index+" is below Trade Index "+(string)threshold+"."
+                                         : "Source symbol trade index is unavailable.";
    else
    {
       symbol=order.estimated ? order.symbol : BrokerSymbolName(order.symbol);
@@ -483,13 +550,15 @@ bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool all
       receipt.status="submitting"; receipt.reason="Submission recorded. Waiting for broker result.";
       if(!SaveReceipt(file,receipt))
       {
+         LogBridgeIssue(CopyOrderContext(order),"Could not record the order attempt.",GetLastError());
          FileClose(file);
          SetPanelOrder(order.at,order.symbol,"review","Could not record the order attempt. Check Experts and folder access.");
-         Print("SignalStart ",order.id," could not record the order attempt");
          return false;
       }
       if(NowMs()>=order.active_until)
       { receipt.status="skipped"; receipt.reason="Source trade expired before submission."; }
+      else if(!RecordEstimatedCloseGroup(directory,order))
+      { receipt.status="skipped"; receipt.reason="Could not save the estimated trade's source link."; }
       else
       {
          SubmitCopy(prepared,symbol,receipt);
@@ -501,8 +570,10 @@ bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool all
       }
    }
    const bool saved=SaveReceipt(file,receipt);
+   if(!saved) LogBridgeIssue(CopyOrderContext(order),"Could not save the order receipt.",GetLastError());
    FileClose(file);
    if(!saved) SetPanelOrder(order.at,order.symbol,"review","Could not save order receipt. Check Experts and broker history.");
-   Print("SignalStart ",order.id," ",saved ? receipt.status : "Review receipt write"," | ",order.symbol," | ",receipt.reason);
+   Print("SignalStart ",CopyOrderContext(order)," | ",saved ? receipt.status : "Review receipt write",
+      symbol!="" && symbol!=order.symbol ? " | broker symbol "+symbol : ""," | ",receipt.reason);
    return saved;
 }
