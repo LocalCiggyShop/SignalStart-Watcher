@@ -22,12 +22,6 @@ bool PanelBiasMatchesOpening(const int panel_count,const int opening_count,
    return panel_count>0 && panel_count==required && opening_count>panel_count && panel_at>0 && panel_at<opening_at;
 }
 
-bool PanelOpeningMatchesObservation(const int opening_count,const int observed_count,
-                                    const long observed_at,const long last_source_at)
-{
-   return opening_count>0 && opening_count==observed_count && observed_at>0 && observed_at<=last_source_at;
-}
-
 bool PanelDirectionRestartAllowed(const int interval_seconds,const long detached_at,const long attached_at)
 {
    const long window=(long)(interval_seconds/120)*60000;
@@ -38,14 +32,15 @@ class PaperDirectionCycle
 {
 private:
    bool armed,polled;
-   long last_source,opened,confirmed,follow_up_ms;
-   int direction,opening_count,previous_comparison;
+   long last_source,opened,confirmed,order_confirmed,follow_up_ms;
+   int direction,order_side,opening_count,previous_comparison;
    double previous_pl,previous_price;
 
 public:
    void Reset()
    {
       armed=false; polled=false; last_source=0; opened=0; confirmed=0; direction=0; opening_count=1;
+      order_confirmed=0; order_side=0;
       previous_pl=0; previous_price=0; previous_comparison=0; follow_up_ms=0;
    }
    void ArmObservedOpening(const int count,const long window_ms)
@@ -58,15 +53,21 @@ public:
    }
    long OpenedAt() { return opened; }
    long ConfirmedAt() { return confirmed; }
+   long OrderConfirmedAt() { return order_confirmed; }
+   int OrderSide() { return order_side; }
    long LastSourceAt() { return last_source; }
    int OpeningCount() { return opened>0 ? opening_count : 0; }
    int Direction() { return direction; }
    bool Armed() { return armed; }
    bool UsedPanelDirection() { return opened>0 && confirmed==opened; }
    bool PolledOpening() { return polled && opened>0; }
+   bool Monitoring(const long now)
+   {
+      return opened>0 && (polled ? now-opened<=follow_up_ms : now-last_source<=DirectionSampleFreshMs);
+   }
    bool PendingPolledOpening(const long now)
    {
-      return PolledOpening() && direction==0 && now-opened<=follow_up_ms;
+      return polled && direction==0 && Monitoring(now);
    }
    double LastPrice() { return previous_price; }
    double LastPL() { return previous_pl; }
@@ -76,7 +77,7 @@ public:
    {
       const bool was_open=opened>0;
       const bool gap=last_source>0 && source_at-last_source>DirectionSampleFreshMs;
-      const bool fresh_poll=PendingPolledOpening(source_at) && count==opening_count && same_position;
+      const bool fresh_poll=polled && Monitoring(source_at) && count==opening_count && same_position;
       const bool expired_poll=polled && was_open && direction==0 && source_at-opened>follow_up_ms;
       if(source_at<=0 || count<0 || count>opening_count || (gap && !fresh_poll) || expired_poll ||
          (was_open && count>0 && (count!=opening_count || !same_position)))
@@ -100,28 +101,29 @@ public:
          opened=source_at;
          if(comparison_fresh && (panel_side==1 || panel_side==-1))
          {
-            direction=panel_side;
-            confirmed=source_at;
+            direction=panel_side; order_side=panel_side;
+            confirmed=source_at; order_confirmed=source_at;
             return PAPER_PANEL_DIRECTION;
          }
       }
-      if(direction==0)
+      if(polled && (gap || !comparison_fresh))
       {
-         if(polled && (gap || !comparison_fresh))
-         {
-            previous_price=0;
-            previous_comparison=0;
-         }
-         // A repeated page value confirms the trade is still open but adds no P/L movement.
-         if(polled && comparison_fresh && previous_price>0 && pl==previous_pl) return PAPER_NONE;
-         const int comparison=comparison_fresh ? DirectionFromMoves(previous_pl,pl,previous_price,price) : 0;
-         direction=DirectionFromAgreement(previous_comparison,comparison);
-         previous_pl=pl; previous_price=polled && !comparison_fresh ? 0 : price; previous_comparison=comparison;
-         if(direction!=0)
-         {
-            confirmed=source_at;
-            return PAPER_ESTIMATED;
-         }
+         previous_price=0;
+         previous_comparison=0;
+      }
+      // A repeated page value confirms the trade is still open but adds no P/L movement.
+      if(polled && comparison_fresh && previous_price>0 && pl==previous_pl) return PAPER_NONE;
+      const int comparison=comparison_fresh ? DirectionFromMoves(previous_pl,pl,previous_price,price) : 0;
+      const int agreed=DirectionFromAgreement(previous_comparison,comparison);
+      previous_pl=pl; previous_price=comparison_fresh ? price : 0; previous_comparison=comparison;
+      if(agreed!=0 && agreed!=direction)
+      {
+         // A reversal updates the signal direction without renewing this opening's order.
+         order_side=direction==0 ? agreed : 0;
+         if(order_side!=0) order_confirmed=source_at;
+         direction=agreed;
+         confirmed=source_at;
+         return PAPER_ESTIMATED;
       }
       return was_open ? PAPER_NONE : PAPER_OPENED;
    }

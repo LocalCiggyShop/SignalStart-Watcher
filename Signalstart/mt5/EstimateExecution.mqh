@@ -141,11 +141,14 @@ int ReadDirectionSamples(const string path,SignalEstimate &state,DirectionSample
 {
    const int file=FileOpen(path,FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE,0,CP_UTF8);
    if(file==INVALID_HANDLE) return -1;
+   const ulong size=FileSize(file);
+   // The browser's first write creates an empty path before it commits the first revision.
+   if(size==0 && state.revision=="") { FileClose(file); return 0; }
    string fields[];
    const string header=FileReadString(file);
    const int header_count=StringSplit(header,'\t',fields);
    const string identity="SSD1\t"+(string)AccountInfoInteger(ACCOUNT_LOGIN)+"\t"+ReceiptText(AccountInfoString(ACCOUNT_SERVER))+"\t";
-   if(FileSize(file)>192000 || header_count!=6 || StringFind(header,identity)!=0 ||
+   if(size>192000 || header_count!=6 || StringFind(header,identity)!=0 ||
       StringLen(fields[3])!=36 || !CopyNumberField(fields[4]) ||
       (fields[5]!="-" && (StringLen(fields[5])>19 || !CopyNumberField(fields[5]))))
    { FileClose(file); return -1; }
@@ -242,8 +245,8 @@ void PrepareEstimatedEntry(CopyOrder &order,const SignalEstimate &state,const lo
 void BuildEstimatedOrders(SignalEstimate &state,const long now,const int side,const int threshold)
 {
    const long opened=state.cycle.OpenedAt();
-   const long confirmed=state.cycle.ConfirmedAt();
-   if((side!=1 && side!=-1) || (threshold>0 && state.trade_index==0) ||
+   const long confirmed=state.cycle.OrderConfirmedAt();
+   if((side!=1 && side!=-1) || side!=state.cycle.OrderSide() || (threshold>0 && state.trade_index==0) ||
       !EstimateOrderFresh(estimate_enabled_at,opened,confirmed,state.cycle.LastSourceAt(),now)) return;
    if(ArraySize(state.entries)==0 || state.entries[0].order.at!=opened)
    {
@@ -273,6 +276,7 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
 {
    const string path="SignalStartBridge\\direction-"+row.id+"-"+writer+".tsv";
    RevokeEstimatedEntries(state);
+   if(row.open_trades==0) ClearFlatPanelDirection(row.id,row.sample_at);
    DirectionSample samples[];
    if(state.revision!="" && StringFind(state.revision,path)!=0)
    {
@@ -294,15 +298,18 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
       ResetEstimate(state);
       if(!missing) state.armed_at=now+1000;
       state.status="Waiting";
-      state.details=missing ? "Waiting for a new position from a browser refresh or live source update."
-                            : "Waiting for a complete direction feed for "+state.name+".";
+      state.details=missing ? "A new position can be detected on a browser refresh or live source update."
+                            : "A complete direction feed is needed for "+state.name+".";
       return;
    }
    for(int i=0;result==1 && i<ArraySize(samples);i++)
    {
       const DirectionSample sample=samples[i];
       const long armed_at=sample.polled_opening ? estimate_enabled_at : MathMax(state.armed_at,estimate_enabled_at);
-      if(sample.at<=state.last_at || sample.at<armed_at || (sample.source_at>0 && sample.source_at<armed_at)) continue;
+      if(sample.at<=state.last_at) continue;
+      if(sample.count==0 && sample.source_at>0) ClearFlatPanelDirection(row.id,sample.source_at);
+      if(sample.at<armed_at || (sample.source_at>0 && sample.source_at<armed_at) ||
+         (sample.count>0 && row.open_trades==0 && row.sample_at>=sample.source_at)) continue;
       state.last_at=sample.at;
       const bool tracking=sample.count>0 && sample.symbol!="-";
       const string broker=tracking ? PreviewBrokerSymbol(sample.symbol) : "";
@@ -323,9 +330,9 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
          state.cycle.ArmObservedOpening(sample.count,(long)EstimateFollowUpSeconds*1000);
          state.additional=sample.additional;
       }
-      const bool repeated_poll=state.cycle.PendingPolledOpening(sample.source_at) && same_trade && fresh &&
+      const bool repeated_poll=state.cycle.PolledOpening() && same_trade && fresh &&
          sample.source_at-state.cycle.LastSourceAt()<=DirectionSampleFreshMs && previous_price>0 && sample.pl==previous_pl;
-      const double price=!repeated_poll && panel_side==0 && state.cycle.Direction()==0 && tracking && now-sample.source_at<90000
+      const double price=!repeated_poll && panel_side==0 && state.cycle.Armed() && tracking && fresh
          ? DirectionMidpoint(broker,sample.source_at) : 0;
       const PaperDirectionEvent event=state.cycle.Observe(tracking && broker=="" ? -1 : sample.count,sample.source_at,
          same_trade,sample.pl,price,fresh,panel_side);
@@ -338,6 +345,7 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
                " | used the existing panel direction for the ",broker," opening at ",DirectionTime(sample.source_at));
       else if(event==PAPER_ESTIMATED)
       {
+         RememberPanelDirection(state.id,sample.symbol,broker,sample.count,state.cycle.Direction(),sample.source_at);
          Print("SignalStart direction | signal ",state.id," | ",EstimateText(state.cycle.Direction())," | first seen ",
                DirectionTime(opened)," | two comparisons agreed at ",DirectionTime(sample.source_at)," | P/L ",previous_pl," to ",sample.pl,
                " | ",broker," midpoint ",previous_price," to ",price);
@@ -351,6 +359,14 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
       else if(event==PAPER_INTERRUPTED)
          LogEstimateEnd(state.id,opened,previous_side,sample.at,"Observation interrupted. Verify the position in the selected signal’s History.");
    }
+   if(row.open_trades==0 && row.sample_at>=state.cycle.LastSourceAt())
+   {
+      if(state.cycle.OpenedAt()>0) state.cycle.Reset();
+      state.key="";
+      state.status="Waiting";
+      state.details="The selected signal is flat. Waiting for a new position.";
+      return;
+   }
    if(state.source_symbol!="" && state.source_symbol!="-" && state.broker=="")
    {
       state.status="Symbol map";
@@ -361,7 +377,7 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
    const bool pending_poll=state.cycle.PendingPolledOpening(now);
    const bool expired_poll=state.cycle.PolledOpening() && state.cycle.Direction()==0 && !pending_poll;
    if((result==1 && ArraySize(samples)==0) || expired_poll ||
-      (!pending_poll && now-state.cycle.LastSourceAt()>DirectionSampleFreshMs))
+      (!state.cycle.Monitoring(now) && now-state.cycle.LastSourceAt()>DirectionSampleFreshMs))
    {
       LogEstimateEnd(state.id,state.cycle.OpenedAt(),state.cycle.Direction(),now,
          expired_poll ? "Direction was unconfirmed when the follow-up window ended. Last source sample "+
@@ -370,12 +386,13 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
       state.cycle.Reset();
       state.key="";
       state.status="Waiting";
-      state.details="Waiting for fresh observations from a browser refresh or live source update.";
+      state.details="A fresh observation from a browser refresh or live source update is needed.";
       return;
    }
    const int side=state.cycle.Direction();
    const int threshold=SignalTradeIndex(state.id);
-   BuildEstimatedOrders(state,now,side,threshold);
+   const int retained_side=RetainedPanelSide(row);
+   if(retained_side==0 || retained_side==side) BuildEstimatedOrders(state,now,side,threshold);
    if(side!=0)
    {
       const bool index_missing=threshold>0 && state.trade_index==0;
@@ -396,14 +413,12 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
    else if(state.cycle.OpenedAt()>0)
    {
       state.status="Waiting for P/L update";
-      state.details="Waiting for two consecutive P/L and price comparisons that agree.\nLatest P/L "+
+      state.details="Comparing floating P/L and price for two consecutive results that agree.\nLatest P/L "+
          DoubleToString(state.cycle.LastPL(),2)+" | "+state.broker+" midpoint "+
          (state.cycle.LastPrice()>0 ? DoubleToString(state.cycle.LastPrice(),(int)SymbolInfoInteger(state.broker,SYMBOL_DIGITS)+1) : "unavailable");
    }
-   else if(state.cycle.Armed())
-   { state.status="Waiting"; state.details="The selected signal is flat. Waiting for one new position."; }
    else
-   { state.status="Waiting"; state.details="Waiting for an observed increase in open trades."; }
+   { state.status="Waiting"; state.details="A new source position is needed to start an estimate."; }
 }
 
 void CheckEstimatedDirection(const bool bridge_available,const bool check_idle)
@@ -419,6 +434,7 @@ void CheckEstimatedDirection(const bool bridge_available,const bool check_idle)
       estimate_details=blocked!="" ? blocked : "Waiting for the selected signals and shared folder.";
       return;
    }
+   SetPanelDirectionWriter(writer);
    bool retained[];
    ArrayResize(retained,ArraySize(estimates)); ArrayInitialize(retained,false);
    int active=0;
@@ -443,11 +459,13 @@ void CheckEstimatedDirection(const bool bridge_available,const bool check_idle)
       estimates[index].name=panel_signals[i].name;
       retained[index]=true;
       const long due=estimates[index].next_check;
-      if(check_idle || (due>0 && checked_at>=due))
+      const bool closed=panel_signals[i].open_trades==0 && estimates[index].cycle.OpenedAt()>0 &&
+         panel_signals[i].sample_at>=estimates[index].cycle.LastSourceAt();
+      if(check_idle || closed || (due>0 && checked_at>=due))
       {
          CheckSignalEstimate(estimates[index],panel_signals[i],writer);
          const int interval=estimates[index].cycle.PolledOpening() ? (int)MathMin(EstimateUpdateSeconds,8) : EstimateUpdateSeconds;
-         estimates[index].next_check=estimates[index].cycle.OpenedAt()>0 && estimates[index].cycle.Direction()==0
+         estimates[index].next_check=estimates[index].cycle.Monitoring(NowMs())
             ? checked_at+(long)interval*1000 : 0;
       }
       if(estimates[index].cycle.OpenedAt()>0) active++;

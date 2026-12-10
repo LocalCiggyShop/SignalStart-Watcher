@@ -30,8 +30,8 @@ const string panel_direction_state_version="PANELDIRECTION2";
 struct PanelDirectionBias
 {
    string signal_id,symbol,broker;
-   long at;
-   int open_trades,side;
+   long at,observed_at,previous_observed_at;
+   int open_trades,previous_open_trades,side;
 };
 
 PanelDirectionBias panel_direction_biases[];
@@ -160,37 +160,78 @@ int FindPanelDirectionBias(const string signal_id)
    return -1;
 }
 
+void SetPanelDirectionWriter(const string writer)
+{
+   if(writer==panel_direction_writer) return;
+   panel_direction_writer=writer;
+   panel_direction_path=writer=="" ? "" : "SignalStartBridge\\panel-direction-"+writer+".tsv";
+   ArrayFree(panel_direction_biases);
+   ArrayFree(panel_directions);
+   panel_directions_revision="";
+   panel_directions_available=false;
+}
+
+void ClearFlatPanelDirection(const string id,const long flat_at)
+{
+   const int bias=FindPanelDirectionBias(id),sample=FindPanelDirection(id);
+   if(bias>=0 && panel_direction_biases[bias].at<=flat_at) ArrayRemove(panel_direction_biases,bias,1);
+   if(sample>=0 && panel_directions[sample].at<=flat_at) ArrayRemove(panel_directions,sample,1);
+}
+
+void ObservePanelBasket(PanelDirectionBias &bias,const int count,const long at)
+{
+   if(at<=bias.observed_at) return;
+   if(count!=bias.open_trades)
+   {
+      bias.previous_open_trades=bias.open_trades;
+      bias.previous_observed_at=bias.observed_at;
+      bias.open_trades=count;
+   }
+   bias.observed_at=at;
+}
+
+void RememberPanelDirection(const string id,const string symbol,const string broker,const int count,
+                            const int side,const long at)
+{
+   int index=FindPanelDirectionBias(id);
+   if(index>=0 && panel_direction_biases[index].at>at) return;
+   if(index<0)
+   {
+      index=ArraySize(panel_direction_biases);
+      if(ArrayResize(panel_direction_biases,index+1,16)!=index+1) return;
+   }
+   panel_direction_biases[index].signal_id=id;
+   panel_direction_biases[index].symbol=symbol;
+   panel_direction_biases[index].broker=broker;
+   panel_direction_biases[index].at=at;
+   panel_direction_biases[index].observed_at=at;
+   panel_direction_biases[index].previous_observed_at=0;
+   panel_direction_biases[index].open_trades=count;
+   panel_direction_biases[index].previous_open_trades=0;
+   panel_direction_biases[index].side=side;
+}
+
+bool RetainedPanelDirection(const PanelSignal &row,PanelDirectionBias &direction)
+{
+   if(!row.enabled || row.open_trades<=0) return false;
+   const int index=FindPanelDirectionBias(row.id);
+   if(index<0) return false;
+   direction=panel_direction_biases[index];
+   return (row.history_symbol || row.symbols=="" || row.symbols==direction.symbol) &&
+      direction.broker==PreviewBrokerSymbol(direction.symbol);
+}
+
+int RetainedPanelSide(const PanelSignal &row)
+{
+   PanelDirectionBias direction;
+   return RetainedPanelDirection(row,direction) ? direction.side : 0;
+}
+
 bool PanelDirectionUsable(const PanelSignal &row,const PanelDirectionSample &sample)
 {
    return row.enabled && row.open_trades>0 && sample.open_trades==row.open_trades &&
       (sample.side==1 || sample.side==-1) && (sample.midpoint>0 || sample.restored) && sample.symbol==row.symbols &&
-      Fresh(sample.at) && sample.broker!="" && sample.broker==PreviewBrokerSymbol(sample.symbol);
-}
-
-bool ConfirmedOpeningBias(const string signal_id,PanelDirectionBias &bias,long &last_source_at)
-{
-   const int index=EstimateIndex(signal_id);
-   if(index<0 || panel_direction_writer=="" || StringFind(estimates[index].revision,
-      "SignalStartBridge\\direction-"+signal_id+"-"+panel_direction_writer+".tsv")!=0) return false;
-   const int side=estimates[index].cycle.Direction();
-   const long confirmed=estimates[index].cycle.ConfirmedAt();
-   if((side!=1 && side!=-1) || !Fresh(confirmed)) return false;
-   bias.signal_id=signal_id;
-   bias.symbol=estimates[index].source_symbol;
-   bias.broker=estimates[index].broker;
-   bias.at=confirmed;
-   bias.open_trades=estimates[index].cycle.OpeningCount();
-   bias.side=side;
-   last_source_at=estimates[index].cycle.LastSourceAt();
-   return true;
-}
-
-bool CurrentOpeningDirection(const PanelSignal &row,const int index,PanelDirectionBias &estimate,long &last_source_at)
-{
-   return ConfirmedOpeningBias(row.id,estimate,last_source_at) && estimate.symbol==row.symbols &&
-      estimate.broker==PreviewBrokerSymbol(row.symbols) &&
-      PanelOpeningMatchesObservation(estimate.open_trades,row.open_trades,row.sample_at,last_source_at) &&
-      (index<0 || !PanelDirectionUsable(row,panel_directions[index]) || estimate.at>=panel_directions[index].at);
+      sample.at>=row.sample_at && Fresh(sample.at) && sample.broker!="" && sample.broker==PreviewBrokerSymbol(sample.symbol);
 }
 
 int PanelDirectionIntervalSeconds()
@@ -214,12 +255,11 @@ void SavePanelDirectionState()
          const int index=FindPanelDirection(row.id);
          if(index<0) continue;
          PanelDirectionSample sample=panel_directions[index];
-         PanelDirectionBias estimate;
-         long last_source_at=0;
-         const bool opening_matches=CurrentOpeningDirection(row,index,estimate,last_source_at) &&
-            sample.symbol==estimate.symbol && sample.broker==estimate.broker && sample.open_trades==estimate.open_trades &&
-            sample.at>=row.sample_at && sample.at<=last_source_at && Fresh(sample.at);
-         if(opening_matches) sample.side=estimate.side;
+         PanelDirectionBias direction;
+         const bool matches=RetainedPanelDirection(row,direction) && sample.symbol==direction.symbol &&
+            sample.broker==direction.broker && sample.open_trades==row.open_trades &&
+            sample.at>=row.sample_at && Fresh(sample.at);
+         if(matches) sample.side=direction.side;
          else if(!PanelDirectionUsable(row,sample)) continue;
          body+=sample.signal_id+"\t"+sample.symbol+"\t"+sample.key+"\t"+sample.broker+"\t"+(string)sample.at+"\t"+
             (string)sample.open_trades+"\t"+(string)sample.side+"\t"+DoubleToString(sample.midpoint,16)+"\r\n";
@@ -298,25 +338,19 @@ void RestorePanelDirections()
 
 void RefreshPanelDirections()
 {
-   panel_direction_writer=panel_signals_available ? BridgeWriter() : "";
-   const string path=panel_direction_writer=="" ? "" : "SignalStartBridge\\panel-direction-"+panel_direction_writer+".tsv";
-   if(path!=panel_direction_path)
+   if(!panel_signals_available || !snapshot_available) return;
+   const string writer=BridgeWriter();
+   if(writer=="") return;
+   SetPanelDirectionWriter(writer);
+   if(!PanelFeedFresh()) return;
+   panel_directions_available=ReadPanelDirections(panel_direction_path);
+   if(!panel_directions_available)
    {
-      ArrayFree(panel_direction_biases);
       ArrayFree(panel_directions);
       panel_directions_revision="";
-   }
-   panel_direction_path=path;
-   panel_directions_available=ReadPanelDirections(path);
-   if(!panel_directions_available || !snapshot_available || !PanelFeedFresh())
-   {
-      ArrayFree(panel_direction_biases);
-      ArrayFree(panel_directions);
-      panel_directions_revision="";
-      return;
    }
 
-   if(panel_direction_restore_pending)
+   if(panel_direction_restore_pending && panel_directions_available)
    {
       panel_direction_restore_pending=false;
       RestorePanelDirections();
@@ -324,35 +358,48 @@ void RefreshPanelDirections()
 
    PanelDirectionBias biases[];
    const int count=ArraySize(panel_signals);
-   if(ArrayResize(biases,count)!=count) { ArrayFree(panel_direction_biases); return; }
+   if(ArrayResize(biases,count)!=count) return;
    int retained=0;
    for(int i=0;i<count;i++)
    {
       const PanelSignal row=panel_signals[i];
-      if(!row.enabled || row.open_trades<=0) continue;
+      if(!row.enabled) continue;
+      if(row.open_trades==0)
+      {
+         ClearFlatPanelDirection(row.id,row.sample_at);
+         const int newer=FindPanelDirectionBias(row.id);
+         if(newer>=0) biases[retained++]=panel_direction_biases[newer];
+         continue;
+      }
       const int sample=FindPanelDirection(row.id),previous=FindPanelDirectionBias(row.id);
       if(sample>=0 && panel_directions[sample].open_trades==0) panel_directions[sample].open_trades=row.open_trades;
-      if(previous>=0)
+      const bool retained_side=previous>=0 &&
+         (row.history_symbol || row.symbols=="" || row.symbols==panel_direction_biases[previous].symbol);
+      if(sample>=0 && PanelDirectionUsable(row,panel_directions[sample]) &&
+         (!retained_side || panel_directions[sample].at>panel_direction_biases[previous].at))
       {
-         const PanelDirectionBias bias=panel_direction_biases[previous];
-         // A manual refresh can display the enlarged basket before the timer reads the opening.
-         if(row.open_trades>bias.open_trades && row.symbols==bias.symbol && Fresh(bias.at) &&
-            (sample<0 || panel_directions[sample].side==0 || panel_directions[sample].at==bias.at))
-         {
-            biases[retained++]=bias;
-            continue;
-         }
+         const PanelDirectionSample direction=panel_directions[sample];
+         biases[retained].signal_id=row.id;
+         biases[retained].symbol=direction.symbol;
+         biases[retained].broker=direction.broker;
+         biases[retained].at=direction.at;
+         biases[retained].observed_at=direction.at;
+         biases[retained].previous_observed_at=0;
+         biases[retained].open_trades=row.open_trades;
+         biases[retained].previous_open_trades=0;
+         biases[retained].side=direction.side;
+         retained++;
       }
-      if(sample<0) continue;
-      const PanelDirectionSample direction=panel_directions[sample];
-      if(!PanelDirectionUsable(row,direction)) continue;
-      biases[retained].signal_id=row.id;
-      biases[retained].symbol=direction.symbol;
-      biases[retained].broker=direction.broker;
-      biases[retained].at=direction.at;
-      biases[retained].open_trades=row.open_trades;
-      biases[retained].side=direction.side;
-      retained++;
+      else if(retained_side)
+      {
+         PanelDirectionBias bias=panel_direction_biases[previous];
+         // The matching sample proves the count. Keep the preceding count for an opening read after the panel.
+         if(sample>=0 && row.open_trades>0 && panel_directions[sample].open_trades==row.open_trades &&
+            panel_directions[sample].symbol==bias.symbol && panel_directions[sample].broker==bias.broker &&
+            panel_directions[sample].at>=row.sample_at && Fresh(panel_directions[sample].at))
+            ObservePanelBasket(bias,row.open_trades,panel_directions[sample].at);
+         biases[retained++]=bias;
+      }
    }
    ArrayResize(biases,retained);
    if(!ArraySwap(panel_direction_biases,biases))
@@ -364,28 +411,21 @@ void RefreshPanelDirections()
 
 bool EligiblePanelBias(const PanelDirectionBias &bias,const DirectionSample &opening,const string broker)
 {
-   return bias.symbol==opening.symbol && bias.broker==broker && Fresh(bias.at) &&
-      PanelBiasMatchesOpening(bias.open_trades,opening.count,bias.at,opening.source_at,opening.previous_count);
+   return bias.symbol==opening.symbol && bias.broker==broker && bias.at<opening.source_at &&
+      ((Fresh(bias.observed_at) && PanelBiasMatchesOpening(bias.open_trades,opening.count,
+         bias.observed_at,opening.source_at,opening.previous_count)) ||
+       (bias.open_trades==opening.count && Fresh(bias.previous_observed_at) && PanelBiasMatchesOpening(bias.previous_open_trades,opening.count,
+         bias.previous_observed_at,opening.source_at,opening.previous_count)));
 }
 
 int PanelSideForOpening(const PanelSignal &row,const DirectionSample &opening,const string broker,const string writer)
 {
-   if(row.open_trades!=opening.count || row.symbols!=opening.symbol || !PanelFeedFresh() ||
+   if(row.open_trades!=opening.count || row.history_symbol || row.symbols!=opening.symbol || !PanelFeedFresh() ||
       panel_direction_writer!=writer) return 0;
-   int side=0;
-   long confirmed=0;
    const int index=FindPanelDirectionBias(row.id);
-   if(index>=0 && EligiblePanelBias(panel_direction_biases[index],opening,broker))
-   {
-      side=panel_direction_biases[index].side;
-      confirmed=panel_direction_biases[index].at;
-      ArrayRemove(panel_direction_biases,index,1);
-   }
-   PanelDirectionBias estimate;
-   long last_source_at=0;
-   if(ConfirmedOpeningBias(row.id,estimate,last_source_at) && last_source_at<opening.source_at &&
-      estimate.at>=confirmed && EligiblePanelBias(estimate,opening,broker)) return estimate.side;
-   return side;
+   if(index<0 || !EligiblePanelBias(panel_direction_biases[index],opening,broker)) return 0;
+   ObservePanelBasket(panel_direction_biases[index],opening.count,opening.source_at);
+   return panel_direction_biases[index].side;
 }
 
 string PanelDirectionText(const PanelSignal &row,const bool narrow,color &ink,string &details)
@@ -396,22 +436,22 @@ string PanelDirectionText(const PanelSignal &row,const bool narrow,color &ink,st
    if(!row.enabled || !snapshot_available || !PanelFeedFresh()) { details="Waiting for a fresh signal update."; return "—"; }
    const int index=panel_directions_available ? FindPanelDirection(row.id) : -1;
    PanelDirectionBias estimate;
-   long last_source_at=0;
-   if(CurrentOpeningDirection(row,index,estimate,last_source_at))
+   if(RetainedPanelDirection(row,estimate))
    {
       const string direction=estimate.side>0 ? "Buy" : "Sell";
-      details="Possible "+direction+" confirmed for the opening at "+DirectionTime(estimate.at)+".";
+      details="Possible "+direction+" confirmed at "+DirectionTime(estimate.at)+".";
       ink=estimate.side>0 ? PANEL_GOOD : PANEL_BAD;
       return narrow ? direction+"?" : "Possible "+direction;
    }
    if(index<0 || panel_directions[index].symbol!=row.symbols || panel_directions[index].open_trades!=row.open_trades ||
+      panel_directions[index].at<row.sample_at ||
       !Fresh(panel_directions[index].at))
-   { details="Waiting for a fresh observation of an identifiable open trade."; return narrow ? "…" : "Waiting"; }
+   { details="A fresh observation of an identifiable open trade is needed."; return narrow ? "…" : "Unknown"; }
    const PanelDirectionSample sample=panel_directions[index];
    if(sample.broker=="" || sample.broker!=PreviewBrokerSymbol(sample.symbol) || (sample.midpoint<=0 && !sample.restored))
-   { details="Waiting for a broker quote near the observation time. Check Symbol Map."; return narrow ? "…" : "Waiting"; }
+   { details="A broker quote near the observation time is needed. Check Symbol Map."; return narrow ? "…" : "Unknown"; }
    if(sample.side==0)
-   { details="Waiting for two consecutive P/L and price comparisons that agree."; return narrow ? "…" : "Waiting"; }
+   { details="Comparing floating P/L and price for two consecutive results that agree."; return narrow ? "…" : "Calculating"; }
    const string direction=sample.side>0 ? "Buy" : "Sell";
    details="Possible "+direction+(sample.restored ? " restored after the EA restarted."
       : " from two agreeing comparisons of floating P/L and "+sample.broker+" price.");

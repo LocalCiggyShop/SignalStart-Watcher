@@ -1479,7 +1479,7 @@ for (const [existingCount, trigger] of [[0, "poll"], [3, "poll"], [1, "live"], [
     fetchImpl = async () => page(existing, "$0.00");
     await new Promise(resolve => setTimer(resolve, 5));
     await send("POLL_NOW");
-    await waitFor(() => rows().at(-1)?.[2] === "-1");
+    await waitFor(() => rows().at(-1)?.[2] === (existingCount ? "-1" : "0"));
     const closeFile = `closes-${writer}.tsv`;
     await waitFor(() => folder.readFile(closeFile)?.includes("\nG\t") && schedule() !== openingSchedule);
     const queuedAt = Number(folder.readFile(closeFile).split("\r\n")[1].split("\t")[2]);
@@ -1560,6 +1560,57 @@ for (const [label, seconds, lossAt] of [["legacy", null, 240_000], ["default", 2
     assert.equal(samples().filter(row => row[7] === "1").length, 1);
   });
 }
+
+test("a close seen by a follow-up establishes the baseline for a later opening with the same date and symbol", async context => {
+  chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+  const { folder, orderRows } = await startMt5Regression("follow-up-close-then-same-group-opening");
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  context.mock.method(performance, "now", () => now - performance.timeOrigin);
+  const setTimer = globalThis.setTimeout;
+  const followups = [];
+  context.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+    if (ms !== 8000) return setTimer(callback, ms, ...args);
+    followups.push(callback);
+    return { unref() {} };
+  });
+  context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+
+  const open = [["10/12/2026", "XAUUSD"]];
+  const writer = mt5FolderStore.get("folder").writer;
+  const samples = () => (folder.readFile(`direction-123-${writer}.tsv`) || "").trimEnd()
+    .split("\r\n").slice(1, -1).map(line => line.split("\t"));
+  const openings = () => samples().filter(row => row[7] === "1");
+  data.signals["123"] = { ...signal, openTradesSampleAt: now - 5000, openTradeKeys: [] };
+
+  fetchImpl = async () => htmlResponse("$0.07", 1, open);
+  await send("POLL_NOW");
+  await waitFor(() => openings().length === 1);
+  assert.equal(openings()[0][6], "1");
+  const historyCheckedAt = data.signals["123"].historyCheckedAt;
+
+  now += 8000;
+  fetchImpl = async () => htmlResponse("$0.00", 0);
+  assert.equal(followups.length, 1);
+  await followups.shift()();
+  await waitFor(() => samples().at(-1)?.[2] === "0");
+  assert.equal(samples().at(-1)?.[1], String(now), "confirmed flat is distinct from an interrupted feed");
+  assert.equal(data.signals["123"].openTrades, 0);
+  assert.equal(data.signals["123"].openTradesSampleAt, now);
+  assert.deepEqual(data.signals["123"].openTradeKeys, []);
+  assert.equal(data.signals["123"].historyCheckedAt, historyCheckedAt);
+  assert.equal(followups.length, 0);
+
+  // A worker restart can discard the temporary estimate, but the verified count is saved.
+  await import("../background.js?restart-after-follow-up-close");
+  now += 60_000;
+  fetchImpl = async () => htmlResponse("-$1.22", 1, open);
+  await send("POLL_NOW");
+  await waitFor(() => openings().some(row => Number(row[0]) === now));
+  assert.deepEqual(openings().at(-1).slice(4, 7), ["10/12/2026", "XAUUSD", "2"]);
+  assert.equal(data.mt5Trades.symbolTradeNumbers["123"].XAUUSD, 2);
+  assert.deepEqual(orderRows(), []);
+});
 
 test("unusable EA settings stop an earlier estimate when the open trades change", async context => {
   const { folder } = await startMt5Regression("invalid-estimate-window");

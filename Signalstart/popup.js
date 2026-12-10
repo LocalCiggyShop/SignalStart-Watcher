@@ -71,7 +71,20 @@ document.getElementById("panelTitle").textContent = panelTitle;
 document.getElementById("versionLabel").textContent = `Version ${version}`;
 if (mt5Enabled) {
   const download = document.getElementById("mt5DownloadLink");
-  download.href = `https://github.com/${UPDATE_REPOSITORY}/releases/download/v${version}/${MT5_RELEASE_ASSET}`;
+  const releases = `https://github.com/${UPDATE_REPOSITORY}/releases`;
+  download.href = `${releases}/latest`;
+  download.addEventListener("click", async event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    const signal = AbortSignal.timeout(5000);
+    const options = { method: "HEAD", credentials: "omit", cache: "no-cache", signal };
+    for (const url of [`${releases}/download/v${version}/${MT5_RELEASE_ASSET}`, `${releases}/tag/v${version}`]) {
+      const response = await fetch(url, options).catch(() => null);
+      if (response?.ok) return chrome.tabs.create({ url });
+      if (signal.aborted) break;
+    }
+    return chrome.tabs.create({ url: download.href });
+  });
   download.classList.remove("hidden");
 }
 

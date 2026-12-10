@@ -1,5 +1,5 @@
 #property strict
-#property version "1.02"
+#property version "1.03"
 #property description "Local SignalStart panel, mirrored alerts and individual trade copying."
 #include <Trade/Trade.mqh>
 #include "AutoTradeRules.mqh"
@@ -742,7 +742,7 @@ string PanelCopyStatus(const PanelSignal &row,color &ink,string &details)
          const int index=EstimateIndex(row.id);
          details=index<0 ? "Waiting for this signal's direction feed." : estimates[index].details;
          ink=index>=0 && estimates[index].cycle.Armed() ? PANEL_GOOD : PANEL_MUTED;
-         return index<0 ? "Waiting" : estimates[index].status;
+         return index<0 || estimates[index].status=="" ? "Waiting" : estimates[index].status;
       }
       if(!row.copying) return "Off";
       details+=" Verified copies use visible order details.";
@@ -1168,17 +1168,17 @@ int OnInit()
    next_schedule_check=now+(long)SCHEDULE_CHECK_SECONDS*1000;
    next_estimate_check=0;
    timer_ready=SetBridgeTimer();
-   Print("SignalStart Bridge v1.02 started. Check Experts for bridge and trading diagnostics.");
+   Print("SignalStart Bridge v1.03 started. Check Experts for bridge and trading diagnostics.");
    const string block=TradingBlockReason();
    if(block!="") LogBridgeIssue("Trade setup",block);
    ObjectsDeleteAll(0,prefix);
    panel_signals_available=receiver_ready && ReadPanelSignals();
    panel_trade_indices_available=receiver_ready && ReadPanelTradeIndices();
+   RefreshPanelDirections();
    CheckEstimatedDirection(snapshot_available && selected,true);
    ScheduleEstimateCheck((long)GetTickCount64());
    timer_ready=SetBridgeTimer();
    CheckSignalFeedDiagnostics();
-   RefreshPanelDirections();
    DrawPanel();
    return INIT_SUCCEEDED;
 }
@@ -1272,6 +1272,7 @@ void CheckBridge(const bool scheduled,const bool estimate_tick=false)
    panel_trade_indices_available=receiver_ready && ReadPanelTradeIndices();
    CheckSignalFeedDiagnostics();
    if(scheduled && receiver_ready) UpdateSchedulePath();
+   if(scheduled || !estimate_tick) RefreshPanelDirections();
    if(scheduled || estimate_tick)
    {
       CheckEstimatedDirection(result>=0 && selected,scheduled || !schedule_available);
@@ -1282,8 +1283,6 @@ void CheckBridge(const bool scheduled,const bool estimate_tick=false)
       }
       ProcessPush();
    }
-   if(scheduled || !estimate_tick)
-      RefreshPanelDirections();
    DrawPanel();
 }
 

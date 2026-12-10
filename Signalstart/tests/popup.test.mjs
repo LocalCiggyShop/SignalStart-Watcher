@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { MT5_RELEASE_ASSET } from "../update-config.js";
 
 const elements = new Map();
 let testResponse = { ok: true };
@@ -283,6 +285,47 @@ test("live statistics do not reset the previous trade count age while the user i
   assert.equal(element("maxPreviousTradeCountAgeMinutes").value, "12");
 });
 
+test("MT5 download prefers the installed version and falls back to a published release page", async context => {
+  const manifest = chrome.runtime.getManifest();
+  let { version } = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  context.mock.method(chrome.runtime, "getManifest", () => ({ ...manifest, name: "SignalStart Watcher (dev)", version }));
+  const releases = "https://github.com/LocalCiggyShop/SignalStart-Watcher/releases";
+  const latest = `${releases}/latest`;
+  const matching = `${releases}/tag/v${version}`;
+  const archive = `${releases}/download/v${version}/${MT5_RELEASE_ASSET}`;
+  const opened = [];
+  const requests = [];
+  const available = new Set([archive, matching]);
+  context.mock.method(chrome.tabs, "create", async ({ url }) => opened.push(url));
+  context.mock.method(globalThis, "fetch", async (url, options) => {
+    requests.push(url);
+    assert.equal(options.method, "HEAD");
+    return { ok: available.has(url) };
+  });
+
+  await import("../popup.js?mt5-download-published");
+  const link = element("mt5DownloadLink");
+  const click = () => link.events.click({ preventDefault() {} });
+  assert.equal(link.href, latest);
+  assert.deepEqual(requests, [], "opening the popup makes no download request");
+  await click();
+  assert.deepEqual(requests, [archive]);
+  assert.deepEqual(opened, [archive]);
+
+  available.delete(archive);
+  await click();
+  assert.deepEqual(requests.slice(-2), [archive, matching]);
+  assert.equal(opened.at(-1), matching);
+
+  version = "1.5.20";
+  await import("../popup.js?mt5-download-unpublished");
+  await click();
+  assert.deepEqual(requests.slice(-2), [
+    `${releases}/download/v${version}/${MT5_RELEASE_ASSET}`, `${releases}/tag/v${version}`
+  ]);
+  assert.equal(opened.at(-1), latest);
+});
+
 test("MT5 starts empty and requires another manual choice after a folder fails", async context => {
   const manifest = chrome.runtime.getManifest();
   context.mock.method(chrome.runtime, "getManifest", () => ({ ...manifest, name: "SignalStart Floating PL Watcher", version: "1.5.14" }));
@@ -371,7 +414,7 @@ test("MT5 starts empty and requires another manual choice after a folder fails",
   const choose = element("mt5ChooseFolder");
   const location = element("mt5FolderLocation");
   assert.equal(element("mt5DownloadLink").href,
-    "https://github.com/LocalCiggyShop/SignalStart-Watcher/releases/download/v1.5.14/SignalStart-MT5-v1.0.2.zip");
+    "https://github.com/LocalCiggyShop/SignalStart-Watcher/releases/latest");
   assert.equal(location.textContent, "No trade folder selected");
   assert.equal(access.classList.contains("hidden"), true);
   assert.equal(restore.classList.contains("hidden"), true);

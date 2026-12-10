@@ -656,7 +656,10 @@ async function observePolledTrade(signal, stats, capturedAt, {
         tradeIndex: first.tradeIndex, polledOpening, batch: polledOpening ? trade.batch : "" });
     } else {
       if (missing.length === trade.entries.length) source.polledTrade = undefined;
-      if (!interruptPolledTrade(source, at, trade)) return;
+      if (rows.length === 0) {
+        source.lastAt = at;
+        source.samples.push({ at, sourceAt: at, count: 0, pl: 0, key: "-", symbol: "-" });
+      } else if (!interruptPolledTrade(source, at, trade)) return;
     }
     source.samples = source.samples.filter(sample => now - sample.at < DIRECTION_RETENTION_MS).slice(-DIRECTION_SAMPLE_LIMIT);
     void mt5Bridge.publish().catch(console.warn);
@@ -730,7 +733,14 @@ function schedulePolledTradeCheck(signal, trade) {
       const checkedAt = observationTime();
       const stats = await fetchWatchedStats(signal.url, { includeCopyRows: true, includeHistory: false });
       trade.timer = undefined;
-      await observePolledTrade(signal, stats, checkedAt);
+      if (directionSources.get(signal.id)?.polledTrade !== trade) return;
+      if (stats.openTrades !== trade.count && validateCopyRows(stats.copyRows, stats.openTrades)) {
+        // A complete follow-up can see a close between regular polls. Commit that count so
+        // the next opening is compared with the trades that were actually still open.
+        await savePolledSignal(signal, stats, checkedAt, { monitorTrade: true, historyChecked: false });
+      } else {
+        await observePolledTrade(signal, stats, checkedAt);
+      }
     } catch (error) {
       console.warn("SignalStart trade follow-up failed", error);
     } finally {
@@ -1047,7 +1057,7 @@ function observationTime() {
   return performance.timeOrigin + performance.now();
 }
 
-function applyStats(signal, stats, settings, source, afterSave, startedAt) {
+function applyStats(signal, stats, settings, source, afterSave, startedAt, historyChecked = source === "poll") {
   const now = observationTime();
   const observedAt = startedAt ?? (Number.isFinite(stats.capturedAt) ? Math.min(stats.capturedAt, now) : now);
   // A live update can supersede one part of an in-flight poll.
@@ -1096,7 +1106,7 @@ function applyStats(signal, stats, settings, source, afterSave, startedAt) {
     openTradeKeys: tradeKeys ?? null,
     openTradeSymbols: tradeSymbols,
     latestClosedTrade: useHistory ? stats.latestClosedTrade : signal.latestClosedTrade,
-    historyCheckedAt: source === "poll" ? Math.max(signal.historyCheckedAt ?? 0, observedAt) : signal.historyCheckedAt,
+    historyCheckedAt: historyChecked ? Math.max(signal.historyCheckedAt ?? 0, observedAt) : signal.historyCheckedAt,
     freshness: stats.freshness || signal.freshness,
     lastCheckedAt: Date.now(),
     sampleAt: Math.max(observedAt, signal.sampleAt ?? 0),
@@ -1288,29 +1298,33 @@ async function recheckMt5Opening(signal, updated, settings) {
   }
 }
 
+async function savePolledSignal(signal, stats, startedAt, { monitorTrade, historyChecked = true }) {
+  const panelSample = monitorTrade ? await panelDirectionSample(stats, Date.now()) : null;
+  await updateSignals((currentSignals, settings, afterSave, paused) => {
+    if (paused) return { save: false };
+    const current = currentSignals[signal.id];
+    if (!current || current.enabled === false) return { save: false };
+    const updated = applyStats(current, stats, settings, "poll", afterSave, startedAt, historyChecked);
+    if (!updated) return { save: false };
+    if (monitorTrade && updated.openTradesSampleAt === startedAt) {
+      updated.panelDirection = updated.floatingSampleAt === startedAt ? panelSample : null;
+      const notificationTasks = afterSave.splice(0);
+      afterSave.push(() => Promise.all([
+        observePolledCount(current, stats, settings, startedAt).then(status =>
+          status === "incomplete" && recheckMt5Opening(current, updated, settings)),
+        ...notificationTasks.map(task => task())
+      ]));
+    }
+    currentSignals[signal.id] = updated;
+    return { save: true };
+  });
+}
+
 async function pollSignal(signal, monitorTrade) {
   const startedAt = observationTime();
   try {
     const stats = await fetchWatchedStats(signal.url, { includeCopyRows: monitorTrade });
-    const panelSample = monitorTrade ? await panelDirectionSample(stats, Date.now()) : null;
-    await updateSignals((currentSignals, settings, afterSave, paused) => {
-      if (paused) return { save: false };
-      const current = currentSignals[signal.id];
-      if (!current || current.enabled === false) return { save: false };
-      const updated = applyStats(current, stats, settings, "poll", afterSave, startedAt);
-      if (!updated) return { save: false };
-      if (monitorTrade && updated.openTradesSampleAt === startedAt) {
-        updated.panelDirection = updated.floatingSampleAt === startedAt ? panelSample : null;
-        const notificationTasks = afterSave.splice(0);
-        afterSave.push(() => Promise.all([
-          observePolledCount(current, stats, settings, startedAt).then(status =>
-            status === "incomplete" && recheckMt5Opening(current, updated, settings)),
-          ...notificationTasks.map(task => task())
-        ]));
-      }
-      currentSignals[signal.id] = updated;
-      return { save: true };
-    });
+    await savePolledSignal(signal, stats, startedAt, { monitorTrade });
   } catch (error) {
     if (error.name === "AbortError") return;
     await updateSignals((currentSignals, settings, afterSave, paused) => {

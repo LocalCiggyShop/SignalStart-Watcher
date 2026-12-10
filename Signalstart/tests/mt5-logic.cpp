@@ -74,7 +74,10 @@ int main() {
     assert(paper.Observe(1,17000,true,12,2002)==PAPER_ESTIMATED);
     assert(paper.Direction()==1 && paper.ConfirmedAt()==17000);
     assert(paper.Observe(1,17500,true,13,1999)==PAPER_NONE);
-    assert(paper.Direction()==1 && paper.ConfirmedAt()==17000); // One decision per opening.
+    assert(paper.Direction()==1 && paper.ConfirmedAt()==17000); // One opposing comparison keeps Buy.
+    assert(paper.Observe(1,17600,true,14,1998)==PAPER_ESTIMATED);
+    assert(paper.Direction()==-1 && paper.ConfirmedAt()==17600);
+    assert(paper.OrderSide()==0 && paper.OrderConfirmedAt()==17000); // A reversal cannot submit the opening again.
     assert(paper.Observe(0,18000,false,0,0)==PAPER_CLOSED);
     assert(paper.Armed() && paper.Direction()==0);
 
@@ -149,6 +152,17 @@ int main() {
     assert(polled.Observe(1,432000,true,-2,1.25)==PAPER_ESTIMATED);
     assert(polled.Observe(1,440000,true,-3,1.26)==PAPER_NONE);
     assert(polled.Direction()==-1 && polled.ConfirmedAt()==432000);
+    assert(polled.Observe(1,480000,true,-4,1.24)==PAPER_NONE); // Reconnect with a new comparison baseline.
+    assert(polled.Direction()==-1 && polled.Monitoring(480000));
+    assert(polled.Observe(1,488000,true,-5,1.23)==PAPER_NONE);
+    assert(polled.Observe(1,496000,true,-5,1.22)==PAPER_NONE); // An unchanged P/L keeps Sell.
+    assert(polled.Direction()==-1);
+    assert(polled.Observe(1,504000,true,-6,1.21)==PAPER_ESTIMATED);
+    assert(polled.Direction()==1 && polled.ConfirmedAt()==504000);
+    assert(polled.OrderSide()==0 && polled.OrderConfirmedAt()==432000);
+    assert(!EstimateOrderFresh(399000,polled.OpenedAt(),polled.OrderConfirmedAt(),polled.LastSourceAt(),504000));
+    assert(polled.Observe(0,512000,false,0,0)==PAPER_CLOSED);
+    assert(polled.Direction()==0 && !polled.Monitoring(512000));
 
     PaperDirectionCycle added; added.Reset();
     assert(added.Observe(3,500000,false,-2,0.91)==PAPER_NONE);
@@ -174,11 +188,6 @@ int main() {
     assert(!PanelBiasMatchesOpening(0,2,550000,560000,0));
     assert(!PanelBiasMatchesOpening(3,4,560000,560000));
     assert(!PanelBiasMatchesOpening(3,4,565000,560000));
-    assert(PanelOpeningMatchesObservation(3,3,550000,558000));
-    assert(!PanelOpeningMatchesObservation(3,4,550000,558000));
-    assert(!PanelOpeningMatchesObservation(3,0,550000,558000));
-    assert(!PanelOpeningMatchesObservation(3,3,559000,558000));
-
     PaperDirectionCycle biased; biased.Reset();
     assert(biased.Observe(4,560000,false,-7,0,true,-1)==PAPER_NONE);
     biased.ArmObservedOpening(4,follow_up_ms);
