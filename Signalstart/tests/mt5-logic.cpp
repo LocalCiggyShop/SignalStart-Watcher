@@ -2,19 +2,58 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 // Compile the actual MQL headers using their shared C++ syntax, with MQL's 64-bit long.
 #define MathAbs std::abs
 #define MathRound std::round
 #define MathCeil std::ceil
 #define MathFloor std::floor
 #define MathIsValidNumber std::isfinite
+#define MathSqrt std::sqrt
 #define long int64_t
 #include "../mt5/DirectionEstimator.mqh"
+#include "../mt5/MixedDirectionEstimator.mqh"
 #include "../mt5/SignalCycle.mqh"
 #include "../mt5/AutoTradeRules.mqh"
 #undef long
 
+void TestMixedDirection() {
+    MixedBaselineChanges baseline{};
+    baseline.count=6;
+    const double prices[][2]={{1,0},{0,-2},{-1,1},{2,1},{1,-2},{-1,-1}};
+    for(int i=0;i<baseline.count;i++) {
+        baseline.moves[i].price[0]=prices[i][0];
+        baseline.moves[i].price[1]=prices[i][1];
+        baseline.moves[i].pl=12*prices[i][0]-4*prices[i][1];
+    }
+    MixedDirectionModel model{};
+    assert(FitMixedDirectionModel(baseline,2,model));
+    assert(MathAbs(model.sensitivity[0]-12)<1e-10 && MathAbs(model.sensitivity[1]+4)<1e-10);
+    MixedDirectionEvidence evidence;
+    for(int side : {-1,1}) {
+        evidence.Reset();
+        for(int i=0;i<3;i++) {
+            const double change=i==1 ? -0.10 : 0.15;
+            MixedPriceMoves sample{{-0.2,0.3},-3.6+side*10*change};
+            assert(evidence.Observe(sample,model,2,change,0.01)==(i==2 ? side : 0));
+        }
+    }
+    evidence.Reset();
+    const MixedPriceMoves explained{{1,0},12};
+    assert(evidence.Observe(explained,model,2,0.1,0.01)==0);
+    const MixedPriceMoves rises{{0,0},1};
+    for(int i=0;i<8;i++) assert(evidence.Observe(rises,model,2,0.1,0.01)==0); // Needs both price directions.
+    const MixedPriceMoves falls{{0,0},-10};
+    assert(evidence.Observe(falls,model,2,-0.1,0.01)==0); // Inconsistent sensitivity breaks the streak.
+    baseline.moves[5].pl+=20;
+    assert(!FitMixedDirectionModel(baseline,2,model));
+    baseline.moves[5].pl-=20;
+    for(int i=0;i<baseline.count;i++) baseline.moves[i].price[1]=2*baseline.moves[i].price[0];
+    assert(!FitMixedDirectionModel(baseline,2,model)); // The old exposures cannot be separated.
+}
+
 int main() {
+    TestMixedDirection();
     SignalCycle cycle; cycle.Reset();
     cycle.Observe(-10,1); assert(!cycle.CanEnter()); // Starting mid-trade isn't an entry.
     cycle.Observe(0,0); assert(!cycle.Active());
@@ -34,21 +73,17 @@ int main() {
     assert(!SourceVolumeValid(.015,.01,100,.01));
     assert(!SourceVolumeValid(0,.01,100,.01));
     assert(!SourceVolumeValid(101,.01,100,.01));
+    assert(CheckSourceFloatingPL(true,0.01)==SOURCE_PL_IN_PROFIT);
+    assert(CheckSourceFloatingPL(true,0)==SOURCE_PL_ALLOWS_COPY);
+    assert(CheckSourceFloatingPL(true,-0.01)==SOURCE_PL_ALLOWS_COPY);
+    assert(CheckSourceFloatingPL(false,-0.01)==SOURCE_PL_UNAVAILABLE);
+    assert(CheckSourceFloatingPL(true,std::nan(""))==SOURCE_PL_UNAVAILABLE);
     assert(SourceStopsValid(1,100,100.5,0,0,1)); // No mandatory SL or TP.
     assert(SourceStopsValid(-1,100,100.5,0,0,1));
     assert(SourceStopsValid(1,100,100.5,98,103,1));
     assert(SourceStopsValid(-1,100,100.5,103,98,1));
     assert(!SourceStopsValid(1,100,100.5,101,0,0));
     assert(!SourceStopsValid(-1,100,100.5,0,102,0));
-
-    // Three current positions worth $0.30 per tick need nine ticks to recover at least $2.50.
-    assert(MathAbs(MidpointTakeProfit(1,100,100.02,-5,.01,.30)-100.09)<1e-9);
-    assert(MathAbs(MidpointTakeProfit(-1,100,100.02,-5,.01,.30)-99.93)<1e-9);
-    // Higher basket volume shortens the move when each tick is worth more.
-    assert(MathAbs(MidpointTakeProfit(1,100,100.02,-5,.01,.60)-100.05)<1e-9);
-    assert(MidpointTakeProfit(1,100,100.02,-.30,.01,.30)==0); // Target inside the spread.
-    assert(MidpointTakeProfit(1,100,100.02,5,.01,.30)==0);
-    assert(MidpointTakeProfit(-1,100,100.02,-5,.01,0)==0);
 
     assert(DirectionFromMoves(-5,-2,1.25,1.26)==1);
     assert(DirectionFromMoves(-5,-2,1.26,1.25)==-1);
@@ -131,6 +166,12 @@ int main() {
     assert(!TradeIndexAllows(0,EffectiveTradeIndex(0,2)));
     assert(TradeIndexAllows(2,EffectiveTradeIndex(0,2)));
     assert(!TradeIndexAllows(3,EffectiveTradeIndex(default_index,4)));
+    assert(!EstimatedPositionConflicts(true,false,true));  // Another registered signal, same side.
+    assert(!EstimatedPositionConflicts(true,false,false)); // Another registered signal, opposite side.
+    assert(!EstimatedPositionConflicts(true,true,true));
+    assert(EstimatedPositionConflicts(true,true,false));
+    assert(!EstimatedPositionConflicts(false,false,true));  // Manual position on the same symbol.
+    assert(!EstimatedPositionConflicts(false,true,false));  // A matching name alone does not establish ownership.
     assert(EstimateOrderFresh(1000,2000,14000,17000,19000));
     assert(!EstimateOrderFresh(0,2000,14000,17000,19000)); // Trading permission or the chart switch is off.
     assert(!EstimateOrderFresh(3000,2000,14000,17000,19000)); // Opened before arming.
@@ -173,6 +214,30 @@ int main() {
     assert(added.Direction()==1);
     assert(added.Observe(3,532000,true,-10,0.89)==PAPER_INTERRUPTED);
     assert(added.Direction()==0);
+
+    // The late first read identifies the opening in a 1-to-2 increase. Its price cannot cast a vote.
+    const int64_t late_opening=535000;
+    const int64_t first_read=late_opening+43000;
+    PaperDirectionCycle late; late.Reset();
+    assert(first_read-late_opening>DirectionSampleFreshMs);
+    assert(PolledOpeningWithinFollowUp(late_opening,first_read,follow_up_ms));
+    late.ArmObservedOpening(2,follow_up_ms);
+    assert(late.Observe(2,late_opening,false,-2.14,1.12,false,1)==PAPER_OPENED);
+    assert(late.Direction()==0 && late.LastPrice()==0 && late.PendingPolledOpening(first_read));
+    assert(late.Observe(2,late_opening+40000,true,-2.00,1.10)==PAPER_NONE);
+    assert(late.Observe(2,late_opening+48000,true,-1.70,1.11)==PAPER_NONE);
+    assert(late.Direction()==0);
+    assert(late.Observe(2,late_opening+56000,true,-1.40,1.12)==PAPER_ESTIMATED);
+    assert(late.OrderSide()==1 && late.OpenedAt()==late_opening);
+    assert(EstimateOrderFresh(late_opening-1000,late.OpenedAt(),late.OrderConfirmedAt(),late.LastSourceAt(),late_opening+57000));
+
+    late.ArmObservedOpening(2,follow_up_ms);
+    assert(late.Observe(2,late_opening,false,-2.14,0,false)==PAPER_OPENED);
+    assert(late.Observe(2,late_opening+40000,false,-2.00,1.10)==PAPER_INTERRUPTED);
+    assert(late.OrderSide()==0 && !late.PendingPolledOpening(first_read));
+    assert(PolledOpeningWithinFollowUp(late_opening,late_opening+follow_up_ms,follow_up_ms));
+    assert(!PolledOpeningWithinFollowUp(late_opening,late_opening+follow_up_ms+1,follow_up_ms));
+
     assert(PanelDirectionRestartAllowed(300,100000,220000));
     assert(!PanelDirectionRestartAllowed(300,100000,220001));
     assert(PanelDirectionRestartAllowed(900,100000,520000));

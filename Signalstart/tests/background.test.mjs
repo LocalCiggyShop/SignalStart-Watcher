@@ -1406,6 +1406,7 @@ test("the extension-selected signal buffers direction samples while trade copyin
 for (const [existingCount, trigger] of [[0, "poll"], [3, "poll"], [1, "live"], [0, "live"], [0, "poll-retry"]]) {
   test(`a ${trigger} update alerts and checks a locked opening from ${existingCount} to ${existingCount + 1}`, async context => {
     const { folder, orderRows } = await startMt5Regression(`opening-${trigger}-${existingCount}`);
+    if (existingCount === 3) folder.setFile("receiver-mixed-estimates.tsv", "SSME1\t12345\tDemo\t1\r\n");
     const writer = mt5FolderStore.get("folder").writer;
     const name = `direction-123-${writer}.tsv`;
     const rows = () => (folder.readFile(name) || "").trimEnd().split("\r\n").slice(1, -1).map(line => line.split("\t"));
@@ -1461,6 +1462,7 @@ for (const [existingCount, trigger] of [[0, "poll"], [3, "poll"], [1, "live"], [
     assert.equal(rows()[0][5], added[1]);
     assert.equal(rows()[0][0], rows()[0][1], "the opening uses the time of the refresh");
     assert.equal(rows()[0][6], "1");
+    assert.equal(folder.readFile(`mixed-direction-123-${writer}.tsv`), undefined);
     assert.equal(orderRows().length, 0);
     assert.match(data.mt5Trades.estimateNotes["123"].text, /queued for direction estimation/);
     assert.equal(followups.length, 1);
@@ -1611,6 +1613,71 @@ test("a close seen by a follow-up establishes the baseline for a later opening w
   assert.equal(data.mt5Trades.symbolTradeNumbers["123"].XAUUSD, 2);
   assert.deepEqual(orderRows(), []);
 });
+
+for (const transition of ["disabled", "close", "replace"]) {
+  const enabled = transition !== "disabled";
+  test(`mixed-symbol inference ${enabled ? `uses its own feed and cancels on ${transition}` : "is off by default"}`, async context => {
+    chrome.runtime.getManifest = () => ({ name: "SignalStart Watcher (dev)" });
+    const { folder, orderRows } = await startMt5Regression(`mixed-inference-${transition}`);
+    if (enabled) folder.setFile("receiver-mixed-estimates.tsv", "SSME1\t12345\tDemo\t1\r\n");
+    let now = Date.now();
+    context.mock.method(Date, "now", () => now);
+    context.mock.method(performance, "now", () => now - performance.timeOrigin);
+    const setTimer = globalThis.setTimeout;
+    const followups = [];
+    context.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== 8000) return setTimer(callback, ms, ...args);
+      followups.push(callback);
+      return { unref() {} };
+    });
+    context.after(() => { fetchImpl = async () => htmlResponse("$0.00"); });
+
+    const old = [["03/12/2026", "USOUSD"], ["03/12/2026", "USOUSD"],
+      ["04/12/2026", "USOUSD"], ["10/12/2026", "GBPCAD.I"]];
+    const added = ["10/12/2026", "AUDNZD.I"];
+    data.signals["123"] = { ...signal, openTrades: old.length };
+    for (let i = 1; i <= 7; i++) {
+      now += 5 * 60_000;
+      fetchImpl = async () => htmlResponse(`$${i}.00`, old.length, old);
+      await send("POLL_NOW");
+    }
+    assert.equal(data.signals["123"].mixedDirectionBaseline?.samples.length, enabled ? 7 : undefined);
+
+    // The baseline must be available even when the browser worker restarts between polls.
+    await import(`../background.js?mixed-inference-restart-${transition}`);
+    now += 5 * 60_000;
+    fetchImpl = async () => htmlResponse("$9.00", 5, [added, ...old]);
+    await send("POLL_NOW");
+    const writer = mt5FolderStore.get("folder").writer;
+    const path = `mixed-direction-123-${writer}.tsv`;
+    const lines = () => folder.readFile(path)?.trimEnd().split("\r\n") || [];
+    assert.equal(folder.readFile(`direction-123-${writer}.tsv`), undefined);
+    assert.deepEqual(orderRows(), []);
+    if (!enabled) {
+      assert.equal(folder.readFile(path), undefined);
+      assert.equal(followups.length, 0);
+      return;
+    }
+    await waitFor(() => lines().length === 10);
+    assert.deepEqual(lines()[0].split("\t").slice(4), [
+      "123", String(now), "5", "AUDNZD.I", "10/12/2026", "1", "GBPCAD.I|USOUSD", "7", "1"
+    ]);
+    assert.equal(followups.length, 1);
+    now += 8000;
+    fetchImpl = async () => htmlResponse("$8.00", 5, [added, ...old]);
+    await followups.shift()();
+    await waitFor(() => lines().at(-2) === `${now}\t8.000000`);
+    now += 8000;
+    const replacement = ["11/12/2026", "GBPCAD.I"];
+    const changed = transition === "close" ? old : [added, ...old.slice(0, 3), replacement];
+    const removed = transition === "close" ? added : old.at(-1);
+    fetchImpl = async () => htmlResponse("$7.00", changed.length, changed);
+    await followups.shift()();
+    await waitFor(() => lines().length === 2 && data.mt5Trades.closes?.some(close => close.sourceGroup === JSON.stringify(removed)));
+    assert.equal(followups.length, 0);
+    assert.deepEqual(orderRows(), []);
+  });
+}
 
 test("unusable EA settings stop an earlier estimate when the open trades change", async context => {
   const { folder } = await startMt5Regression("invalid-estimate-window");

@@ -2,9 +2,9 @@ struct CopyOrder
 {
    string id,signal_id,signal_name,symbol,close_group;
    bool estimated;
-   long at,active_until,trade_index;
+   long at,active_until,trade_index,source_pl_at;
    int side;
-   double lots,sl,tp;
+   double lots,sl,tp,source_pl;
 };
 
 struct CopyReceipt
@@ -205,39 +205,6 @@ string PreviewBrokerSymbol(const string source)
    return broker;
 }
 
-string CalculateCopyTakeProfit(const CopyOrder &order,const string symbol,const MqlTick &tick,
-                               const double tick_size,double &tp,bool &basket_tp)
-{
-   int positions=0;
-   double lots=0, basket_pl=0;
-   const ENUM_POSITION_TYPE position_type=order.side>0 ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
-   for(int i=PositionsTotal()-1;i>=0;i--)
-   {
-      if(PositionGetTicket(i)==0 || PositionGetString(POSITION_SYMBOL)!=symbol ||
-         (ulong)PositionGetInteger(POSITION_MAGIC)!=MagicNumber || PositionGetInteger(POSITION_TYPE)!=position_type ||
-         !CopyPositionComment(PositionGetString(POSITION_COMMENT))) continue;
-      positions++;
-      lots+=PositionGetDouble(POSITION_VOLUME);
-      basket_pl+=PositionGetDouble(POSITION_PROFIT)+PositionGetDouble(POSITION_SWAP);
-   }
-   if(positions<2) return "";
-   if(!MathIsValidNumber(basket_pl) || basket_pl>=0) return "Midpoint TP needs a losing basket on "+symbol;
-
-   const ENUM_ORDER_TYPE action=order.side>0 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
-   const double exit_quote=order.side>0 ? tick.bid : tick.ask;
-   double profit_per_tick=0;
-   if(tick_size<=0 || exit_quote+order.side*tick_size<=0 ||
-      !OrderCalcProfit(action,symbol,lots,exit_quote,exit_quote+order.side*tick_size,profit_per_tick) ||
-      !MathIsValidNumber(profit_per_tick) || profit_per_tick<=0)
-      return "Could not value a favorable tick for the copied basket on "+symbol;
-
-   const int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
-   tp=NormalizeDouble(MidpointTakeProfit(order.side,tick.bid,tick.ask,basket_pl,tick_size,profit_per_tick),digits);
-   if(tp<=0 || (order.side>0 ? tp<=tick.ask : tp>=tick.bid)) return "Midpoint TP is too close to the entry on "+symbol;
-   basket_tp=true;
-   return "";
-}
-
 bool EstimateHasConflictingPosition(const CopyOrder &order,const string symbol)
 {
    const ENUM_POSITION_TYPE side=order.side>0 ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
@@ -245,15 +212,16 @@ bool EstimateHasConflictingPosition(const CopyOrder &order,const string symbol)
    for(int i=PositionsTotal()-1;i>=0;i--)
    {
       if(PositionGetTicket(i)==0 || PositionGetString(POSITION_SYMBOL)!=symbol) continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC)!=MagicNumber || PositionGetInteger(POSITION_TYPE)!=side) return true;
       const string comment=PositionGetString(POSITION_COMMENT);
-      if(StringFind(comment,"SS+")!=0 || !CopyPositionComment(comment) ||
-         StringSubstr(comment,copy_comment_name_offset)!=name) return true;
+      const bool registered_copy=(ulong)PositionGetInteger(POSITION_MAGIC)==MagicNumber &&
+         StringFind(comment,"SS+")==0 && CopyPositionComment(comment) && StringLen(comment)>copy_comment_name_offset;
+      const bool same_signal=registered_copy && StringSubstr(comment,copy_comment_name_offset)==name;
+      if(EstimatedPositionConflicts(registered_copy,same_signal,PositionGetInteger(POSITION_TYPE)==side)) return true;
    }
    return false;
 }
 
-string CopySkipReason(CopyOrder &order,const string symbol,bool &basket_tp)
+string CopySkipReason(CopyOrder &order,const string symbol,const int tp_points)
 {
    const string blocked=TradingBlockReason();
    if(blocked!="") return blocked;
@@ -264,8 +232,8 @@ string CopySkipReason(CopyOrder &order,const string symbol,bool &basket_tp)
    if(order.estimated || netting)
    {
       if(netting && PositionSelect(symbol)) return "A position already exists on "+symbol;
-      if(!netting && !calculate_tp && EstimateHasConflictingPosition(order,symbol))
-         return "An existing position on "+symbol+" does not match this signal and side.";
+      if(!netting && EstimateHasConflictingPosition(order,symbol))
+         return "An existing SignalStart copy on "+symbol+" is in the opposite direction for this signal.";
       for(int i=0;i<OrdersTotal();i++)
          if(OrderGetTicket(i)>0 && OrderGetString(ORDER_SYMBOL)==symbol) return "An order already exists on "+symbol;
    }
@@ -285,15 +253,10 @@ string CopySkipReason(CopyOrder &order,const string symbol,bool &basket_tp)
       order.sl=EstimatedStopPrice(order.side,entry,EstimateStopLossPoints,point,step);
       if(EstimateStopLossPoints>0 && order.sl<=0) return "Could not price the configured stop loss for the estimated order.";
    }
-   if(take_profit_points==0) order.tp=0;
-   else if(calculate_tp)
+   order.tp=0;
+   if(tp_points>0)
    {
-      const string error=CalculateCopyTakeProfit(order,symbol,tick,step,order.tp,basket_tp);
-      if(error!="") return error;
-   }
-   if(!basket_tp && take_profit_points>0)
-   {
-      order.tp=StopPriceFromPoints(entry,order.side*take_profit_points*point,step);
+      order.tp=StopPriceFromPoints(entry,order.side*(double)tp_points*point,step);
       if(order.tp<=0 || (order.side>0 ? order.tp<=entry : order.tp>=entry))
          return "TakeProfit (Points) must put TP beyond the entry on "+symbol;
    }
@@ -463,7 +426,7 @@ bool RecordEstimatedCloseGroup(const string directory,const CopyOrder &order)
 }
 
 bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool allow_submit,const int threshold,
-                      const string account,const string server,const string directory)
+                      const string account,const string server,const string directory,const int tp_points)
 {
    const string legacy="SignalStartBridge\\receipts\\"+order.id+".tsv";
    const string path=directory+"\\"+order.id+".tsv";
@@ -533,16 +496,20 @@ bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool all
    receipt.ticket=0; receipt.order=0; receipt.filled=0; receipt.remaining=order.lots;
    CopyOrder prepared=order;
    string symbol="";
-   bool basket_tp=false;
-   if(!TradeIndexAllows(order.trade_index,threshold))
-      receipt.reason=order.trade_index>0 ? order.symbol+" trade "+(string)order.trade_index+" is below Trade Index "+(string)threshold+"."
-                                         : "Source symbol trade index is unavailable.";
-   else
+   const string pl_block=SourceFloatingPLBlock(order);
+   receipt.reason=pl_block;
+   if(receipt.reason=="")
    {
-      symbol=order.estimated ? order.symbol : BrokerSymbolName(order.symbol);
-      const string mapped=order.estimated ? "" : MappedSymbol(order.symbol);
-      receipt.reason=symbol=="" && mapped!="" ? "Mapped symbol "+mapped+" is unavailable for this trade."
-                                               : CopySkipReason(prepared,symbol,basket_tp);
+      if(!TradeIndexAllows(order.trade_index,threshold))
+         receipt.reason=order.trade_index>0 ? order.symbol+" trade "+(string)order.trade_index+" is below Trade Index "+(string)threshold+"."
+                                            : "Source symbol trade index is unavailable.";
+      else
+      {
+         symbol=order.estimated ? order.symbol : BrokerSymbolName(order.symbol);
+         const string mapped=order.estimated ? "" : MappedSymbol(order.symbol);
+         receipt.reason=symbol=="" && mapped!="" ? "Mapped symbol "+mapped+" is unavailable for this trade."
+                                                  : CopySkipReason(prepared,symbol,tp_points);
+      }
    }
    if(receipt.reason!="") receipt.status="skipped";
    else
@@ -564,16 +531,17 @@ bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool all
          SubmitCopy(prepared,symbol,receipt);
          if(order.estimated)
             receipt.reason+=" | Estimated "+(order.side>0 ? "Buy" : "Sell");
-         if(basket_tp || (take_profit_points>0 && prepared.tp>0))
-            receipt.reason+=(basket_tp ? " | Midpoint TP " : " | Fixed TP ")+
-               DoubleToString(prepared.tp,(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS));
+         if(tp_points>0 && prepared.tp>0)
+            receipt.reason+=" | Fixed TP "+DoubleToString(prepared.tp,(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS));
       }
    }
    const bool saved=SaveReceipt(file,receipt);
    if(!saved) LogBridgeIssue(CopyOrderContext(order),"Could not save the order receipt.",GetLastError());
    FileClose(file);
    if(!saved) SetPanelOrder(order.at,order.symbol,"review","Could not save order receipt. Check Experts and broker history.");
-   Print("SignalStart ",CopyOrderContext(order)," | ",saved ? receipt.status : "Review receipt write",
+   if(pl_block!="")
+      LogBridgeIssue(CopyOrderContext(order),receipt.reason);
+   else Print("SignalStart ",CopyOrderContext(order)," | ",saved ? receipt.status : "Review receipt write",
       symbol!="" && symbol!=order.symbol ? " | broker symbol "+symbol : ""," | ",receipt.reason);
    return saved;
 }

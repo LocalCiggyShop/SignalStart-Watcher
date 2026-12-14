@@ -432,7 +432,24 @@ string PanelDirectionText(const PanelSignal &row,const bool narrow,color &ink,st
 {
    ink=PANEL_MUTED;
    if(row.open_trades<=0) { details="No open trade to estimate."; return "—"; }
-   if(StringFind(row.symbols,"|")>=0) { details="Direction needs a shared symbol for the price comparison."; return "—"; }
+   if(StringFind(row.symbols,"|")>=0)
+   {
+      if(!InferMultiplePositionsDirection)
+      { details="Direction needs a shared symbol for the price comparison."; return "—"; }
+      details="Mixed-symbol direction needs a new identifiable opening and a recent P/L baseline.";
+      const int mixed_index=EstimateIndex(row.id);
+      if(!row.enabled || !estimate_auto_trade || !snapshot_available || !PanelFeedFresh() || mixed_index<0 ||
+         !estimates[mixed_index].mixed_mode || estimates[mixed_index].mixed.opened==0) return "—";
+      const int side=estimates[mixed_index].mixed.side;
+      if(side==0)
+      {
+         details=estimates[mixed_index].details;
+         return estimates[mixed_index].status=="Calculating" ? (narrow ? "…" : "Calculating") : "—";
+      }
+      details=EstimateText(side)+" for the new "+estimates[mixed_index].source_symbol+" trade.";
+      ink=side>0 ? PANEL_GOOD : PANEL_BAD;
+      return narrow ? (side>0 ? "Buy?" : "Sell?") : EstimateText(side);
+   }
    if(!row.enabled || !snapshot_available || !PanelFeedFresh()) { details="Waiting for a fresh signal update."; return "—"; }
    const int index=panel_directions_available ? FindPanelDirection(row.id) : -1;
    PanelDirectionBias estimate;

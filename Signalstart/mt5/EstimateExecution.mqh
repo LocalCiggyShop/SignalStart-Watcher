@@ -1,4 +1,5 @@
 #include "DirectionEstimator.mqh"
+#include "MixedDirectionEstimator.mqh"
 
 const int DirectionSampleLimit=1000;
 struct DirectionSample
@@ -15,11 +16,25 @@ struct EstimatedEntry
    CopyOrder order;
    bool processed;
 };
+struct MixedDirectionState
+{
+   string revision;
+   long opened,last_at,anchor_at,confirmed;
+   int side,count,references;
+   bool model_ready;
+   string symbols,reference_brokers[MIXED_REFERENCE_LIMIT];
+   double pl,target_price,reference_prices[MIXED_REFERENCE_LIMIT];
+   MixedDirectionModel model;
+   MixedDirectionEvidence evidence;
+};
 struct SignalEstimate
 {
    string id,name,revision,key,source_symbol,broker,status,details,additional;
-   long last_at,trade_index,armed_at,next_check;
+   long last_at,trade_index,armed_at,next_check,source_pl_at;
+   double source_pl;
    PaperDirectionCycle cycle;
+   MixedDirectionState mixed;
+   bool mixed_mode;
    EstimatedEntry entries[];
 };
 
@@ -31,6 +46,11 @@ int EstimateIndex(const string id)
 {
    for(int i=0;i<ArraySize(estimates);i++) if(estimates[i].id==id) return i;
    return -1;
+}
+
+long EstimateOpeningTime(SignalEstimate &state)
+{
+   return state.mixed_mode ? state.mixed.opened : state.cycle.OpenedAt();
 }
 
 string EstimateTradingBlock()
@@ -54,12 +74,15 @@ void RevokeEstimatedEntries(SignalEstimate &state)
 void ResetEstimate(SignalEstimate &state)
 {
    state.cycle.Reset();
+   state.mixed.opened=0;
+   state.mixed.revision="";
    state.key="";
    state.source_symbol="";
    state.broker="";
    state.trade_index=0;
    state.next_check=0;
    state.additional="";
+   state.source_pl_at=0;
    RevokeEstimatedEntries(state);
 }
 
@@ -266,7 +289,12 @@ void BuildEstimatedOrders(SignalEstimate &state,const long now,const int side,co
    state.entries[0].order.trade_index=state.trade_index;
    for(int i=0;i<ArraySize(state.entries);i++)
    {
-      if(!state.entries[i].processed) state.entries[i].order.lots=fixed_lots;
+      if(!state.entries[i].processed)
+      {
+         state.entries[i].order.lots=fixed_lots;
+         state.entries[i].order.source_pl_at=state.source_pl_at;
+         state.entries[i].order.source_pl=state.source_pl;
+      }
       if(state.entries[i].order.side==side && state.entries[i].order.id!="")
          state.entries[i].order.active_until=confirmed+30000;
    }
@@ -286,6 +314,7 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
    ResetLastError();
    const int result=ReadDirectionSamples(path,state,samples);
    const long now=NowMs();
+   const long follow_up_ms=(long)EstimateFollowUpSeconds*1000;
    if(result<0)
    {
       const int error=GetLastError();
@@ -322,12 +351,19 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
       if(tracking && sample.trade_index>0) state.trade_index=sample.trade_index;
       const bool fresh=now-sample.source_at<DirectionSampleFreshMs;
       int panel_side=0;
-      const bool observed_opening=sample.polled_opening && broker!="" && fresh;
+      const bool observed_opening=sample.polled_opening && broker!="";
       if(observed_opening)
       {
-         panel_side=PanelSideForOpening(row,sample,broker,writer);
+         if(!PolledOpeningWithinFollowUp(sample.source_at,now,follow_up_ms))
+         {
+            LogEstimateEnd(state.id,sample.source_at,0,now,"The EA first read the opening after its follow-up window ended.");
+            ResetEstimate(state);
+            continue;
+         }
+         // The opening still identifies the trade during its window. A late quote or panel direction cannot confirm it.
+         if(fresh) panel_side=PanelSideForOpening(row,sample,broker,writer);
          state.armed_at=sample.source_at;
-         state.cycle.ArmObservedOpening(sample.count,(long)EstimateFollowUpSeconds*1000);
+         state.cycle.ArmObservedOpening(sample.count,follow_up_ms);
          state.additional=sample.additional;
       }
       const bool repeated_poll=state.cycle.PolledOpening() && same_trade && fresh &&
@@ -336,6 +372,11 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
          ? DirectionMidpoint(broker,sample.source_at) : 0;
       const PaperDirectionEvent event=state.cycle.Observe(tracking && broker=="" ? -1 : sample.count,sample.source_at,
          same_trade,sample.pl,price,fresh,panel_side);
+      if(sample.source_at>state.source_pl_at && state.cycle.OpenedAt()>0 && sample.source_at==state.cycle.LastSourceAt())
+      {
+         state.source_pl_at=sample.source_at;
+         state.source_pl=sample.pl;
+      }
       if(event==PAPER_OPENED && !observed_opening) state.additional="";
       state.key=sample.key;
       state.source_symbol=sample.symbol;
@@ -353,7 +394,8 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
       else if(event==PAPER_OPENED)
          Print("SignalStart direction | signal ",state.id," | opening first seen ",DirectionTime(sample.source_at),
                " | Open Trades date ",sample.key," | ",sample.count," open | P/L ",sample.pl," | ",broker," midpoint ",
-               price>0 ? DoubleToString(price,(int)SymbolInfoInteger(broker,SYMBOL_DIGITS)+1) : "unavailable");
+               price>0 ? DoubleToString(price,(int)SymbolInfoInteger(broker,SYMBOL_DIGITS)+1) : "unavailable",
+               observed_opening && !fresh ? " | First read was delayed. Waiting for fresh P/L and price comparisons." : "");
       else if(event==PAPER_CLOSED)
          LogEstimateEnd(state.id,opened,previous_side,sample.at,"Flat observed. Compare with the selected signal’s History.");
       else if(event==PAPER_INTERRUPTED)
@@ -421,6 +463,8 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
    { state.status="Waiting"; state.details="A new source position is needed to start an estimate."; }
 }
 
+#include "MixedDirectionExecution.mqh"
+
 void CheckEstimatedDirection(const bool bridge_available,const bool check_idle)
 {
    const string blocked=EstimateTradingBlock();
@@ -450,6 +494,8 @@ void CheckEstimatedDirection(const bool bridge_available,const bool check_idle)
          if(ArrayResize(estimates,index+1)<0 || ArrayResize(retained,index+1)<0) return;
          SignalEstimate fresh;
          fresh.cycle.Reset();
+         fresh.mixed_mode=false;
+         fresh.mixed.opened=0;
          fresh.last_at=0; fresh.trade_index=0; fresh.next_check=0;
          fresh.additional="";
          fresh.id=id;
@@ -459,16 +505,28 @@ void CheckEstimatedDirection(const bool bridge_available,const bool check_idle)
       estimates[index].name=panel_signals[i].name;
       retained[index]=true;
       const long due=estimates[index].next_check;
+      const bool mixed=InferMultiplePositionsDirection && StringFind(panel_signals[i].symbols,"|")>=0;
+      const bool mode_changed=mixed!=estimates[index].mixed_mode;
+      if(mode_changed)
+      {
+         ResetEstimate(estimates[index]);
+         estimates[index].mixed_mode=mixed;
+      }
       const bool closed=panel_signals[i].open_trades==0 && estimates[index].cycle.OpenedAt()>0 &&
          panel_signals[i].sample_at>=estimates[index].cycle.LastSourceAt();
-      if(check_idle || closed || (due>0 && checked_at>=due))
+      const bool mixed_count_changed=mixed && estimates[index].mixed.opened>0 &&
+         estimates[index].mixed.count!=panel_signals[i].open_trades;
+      if(check_idle || closed || mode_changed || mixed_count_changed || (due>0 && checked_at>=due))
       {
-         CheckSignalEstimate(estimates[index],panel_signals[i],writer);
-         const int interval=estimates[index].cycle.PolledOpening() ? (int)MathMin(EstimateUpdateSeconds,8) : EstimateUpdateSeconds;
-         estimates[index].next_check=estimates[index].cycle.Monitoring(NowMs())
-            ? checked_at+(long)interval*1000 : 0;
+         if(mixed) CheckMixedDirection(estimates[index],panel_signals[i],writer,checked_at);
+         else
+         {
+            CheckSignalEstimate(estimates[index],panel_signals[i],writer);
+            const int interval=estimates[index].cycle.PolledOpening() ? (int)MathMin(EstimateUpdateSeconds,8) : EstimateUpdateSeconds;
+            estimates[index].next_check=estimates[index].cycle.Monitoring(NowMs()) ? checked_at+(long)interval*1000 : 0;
+         }
       }
-      if(estimates[index].cycle.OpenedAt()>0) active++;
+      if(EstimateOpeningTime(estimates[index])>0) active++;
    }
    for(int i=ArraySize(estimates)-1;i>=0;i--)
       if(!retained[i]) ArrayRemove(estimates,i,1);

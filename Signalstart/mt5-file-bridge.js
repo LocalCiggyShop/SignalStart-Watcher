@@ -296,6 +296,7 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
   let folderSettings;
   let lastSnapshot;
   const lastDirectionFeeds = new Map();
+  const lastMixedDirectionFeeds = new Map();
   let lastSignalFeed;
   let lastPanelDirectionFeed;
   let lastCloseFeed;
@@ -340,6 +341,19 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
     return Number(value[1]) * 1000;
   }
 
+  async function mixedDirectionEnabled({ selectionId, account, server }) {
+    const selection = folderSettings ?? await readFolder();
+    if (!selection || selection.id !== selectionId || selection.account !== account || selection.server !== server)
+      return false;
+    try {
+      const settings = await readText(selection.folder, "receiver-mixed-estimates.tsv", 1024);
+      return settings.replace(/\r?\n$/, "") === `SSME1\t${account}\t${server}\t1`;
+    } catch (error) {
+      if (error.name !== "NotFoundError") throw error;
+      return false;
+    }
+  }
+
   function selectFolder(id, onSelected) {
     return enqueue(async () => {
       try {
@@ -361,6 +375,7 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
         folderSettings = selection;
         lastSnapshot = undefined;
         lastDirectionFeeds.clear();
+        lastMixedDirectionFeeds.clear();
         lastSignalFeed = undefined;
         lastPanelDirectionFeed = undefined;
         lastCloseFeed = undefined;
@@ -393,6 +408,7 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
           folderSettings = undefined;
           lastSnapshot = undefined;
           lastDirectionFeeds.clear();
+          lastMixedDirectionFeeds.clear();
           lastSignalFeed = undefined;
           lastPanelDirectionFeed = undefined;
           lastCloseFeed = undefined;
@@ -463,6 +479,26 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
             if (feeds.has(signalId)) lastDirectionFeeds.set(signalId, signature);
             else lastDirectionFeeds.delete(signalId);
           }
+          const mixedFeeds = new Map((state.mixedDirectionFeeds || []).map(feed => [feed.signalId, feed.trade]));
+          for (const signalId of new Set([...lastMixedDirectionFeeds.keys(), ...mixedFeeds.keys()])) {
+            const trade = mixedFeeds.get(signalId);
+            const signature = trade ? `${trade.opened}|${trade.samples.at(-1).at}` : "";
+            if (signature !== lastMixedDirectionFeeds.get(signalId)) {
+              const fields = trade ? [signalId, trade.opened, trade.count, trade.symbol, trade.entry.key,
+                trade.entry.tradeIndex, trade.oldSymbols.join("|"), trade.baseline.length, trade.samples.length] : [signalId];
+              const body = trade ? [...trade.baseline, ...trade.samples].map(sample =>
+                `${sample.at}\t${sample.pl.toFixed(6)}\r\n`).join("") : "";
+              try {
+                await writeOwnedFeed(folderSettings, `mixed-direction-${signalId}`, "SSMD1", fields, body, !!trade);
+              } catch (error) {
+                if (error.name === "NotAllowedError") throw error;
+                console.warn("Could not publish the mixed-symbol direction feed", error);
+                continue;
+              }
+            }
+            if (mixedFeeds.has(signalId)) lastMixedDirectionFeeds.set(signalId, signature);
+            else lastMixedDirectionFeeds.delete(signalId);
+          }
           const signals = state.panelSignals || [];
           const tradeIndexRows = [];
           const signalBody = signals.map(signal => {
@@ -532,7 +568,8 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
               const sample = samples.at(-1);
               return [id, sample?.count, sample?.key, sample?.symbol, sample?.tradeIndex ?? 0];
             });
-            const signature = JSON.stringify([minutes, dueAt, completedAt, state.pollMinutes, scope, positions, closeBody,
+            const mixedOpenings = [...mixedFeeds].filter(([, trade]) => trade).map(([id, trade]) => [id, trade.opened]);
+            const signature = JSON.stringify([minutes, dueAt, completedAt, state.pollMinutes, scope, positions, mixedOpenings, closeBody,
               state.alerts.map(alert => alert.id), state.orders.map(order => [order.id, order.activeUntil])]);
             if (signature !== lastScheduleFeed) {
               // Commit this after the data it signals, so the EA can read the matching feeds immediately.
@@ -585,5 +622,6 @@ export function createMt5FileBridge({ readState, readStatus, writeStatus, onSnap
     return publishing;
   }
 
-  return { publish, selectFolder, estimateFollowUpMs, resume() { refresh = true; return publish(); } };
+  return { publish, selectFolder, estimateFollowUpMs, mixedDirectionEnabled,
+    resume() { refresh = true; return publish(); } };
 }

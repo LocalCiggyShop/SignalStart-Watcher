@@ -34,9 +34,22 @@ int EffectiveTradeIndex(const int default_index,const int signal_index)
    return signal_index<0 ? default_index : signal_index;
 }
 
+enum SourceFloatingPLStatus { SOURCE_PL_UNAVAILABLE, SOURCE_PL_IN_PROFIT, SOURCE_PL_ALLOWS_COPY };
+
+SourceFloatingPLStatus CheckSourceFloatingPL(const bool fresh,const double pl)
+{
+   if(!fresh || !MathIsValidNumber(pl)) return SOURCE_PL_UNAVAILABLE;
+   return pl>0 ? SOURCE_PL_IN_PROFIT : SOURCE_PL_ALLOWS_COPY;
+}
+
 bool TradeIndexAllows(const long source_index,const int threshold)
 {
    return threshold==0 || source_index>=threshold;
+}
+
+bool EstimatedPositionConflicts(const bool registered_copy,const bool same_signal,const bool same_side)
+{
+   return registered_copy && same_signal && !same_side;
 }
 
 bool CopyVolumeComplete(const double filled,const double requested)
@@ -75,15 +88,4 @@ double EstimatedStopPrice(const int side,const double entry,const int points,con
    return points==0 ? 0 : StopPriceFromPoints(entry,-side*points*point,tick_size);
 }
 
-double MidpointTakeProfit(const int side,const double bid,const double ask,const double basket_pl,
-                          const double tick_size,const double profit_per_tick)
-{
-   if((side!=1 && side!=-1) || bid<=0 || ask<bid || basket_pl>=0 || tick_size<=0 || profit_per_tick<=0 ||
-      !MathIsValidNumber(basket_pl) || !MathIsValidNumber(profit_per_tick)) return 0;
-   const double exit_quote=side>0 ? bid : ask;
-   const double target_ticks=exit_quote/tick_size + side*(-basket_pl/2)/profit_per_tick;
-   const double tp=tick_size*(side>0 ? MathCeil(target_ticks-0.00000001) : MathFloor(target_ticks+0.00000001));
-   if(!MathIsValidNumber(tp) || tp<=0 || (side>0 ? tp<=ask : tp>=bid)) return 0;
-   return tp;
-}
 #endif

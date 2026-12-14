@@ -1,6 +1,7 @@
 const string trade_settings_file="panel-trade-settings.tsv";
 const string signal_trade_indices_file="panel-signal-trade-indices.tsv";
-const int MAX_SIGNAL_TRADE_INDICES=4000;
+const string signal_tp_points_file="panel-signal-tp-points.tsv";
+const int MAX_SIGNAL_OVERRIDES=4000;
 const int MAX_SYMBOL_MAP_LENGTH=2048;
 #define MAX_SYMBOL_MAPPINGS 64
 int trade_index=0,take_profit_points=0;
@@ -16,46 +17,52 @@ bool ReadPanelWholeNumber(const string value,int &result)
    return true;
 }
 
-struct SignalTradeIndexSetting
+struct SignalSetting
 {
    string signal_id;
-   int threshold;
+   int value;
 };
 
-SignalTradeIndexSetting signal_trade_index_settings[];
+SignalSetting signal_trade_index_settings[],signal_tp_points_settings[];
 
-int FindSignalTradeIndex(const SignalTradeIndexSetting &settings[],const string signal_id)
+int FindSignalSetting(const SignalSetting &settings[],const string signal_id)
 {
    for(int i=0;i<ArraySize(settings);i++)
       if(settings[i].signal_id==signal_id) return i;
    return -1;
 }
 
-int SignalTradeIndexOverride(const string signal_id)
+int SignalSettingOverride(const SignalSetting &settings[],const string signal_id)
 {
-   const int index=FindSignalTradeIndex(signal_trade_index_settings,signal_id);
-   return index<0 ? -1 : signal_trade_index_settings[index].threshold;
+   const int index=FindSignalSetting(settings,signal_id);
+   return index<0 ? -1 : settings[index].value;
 }
 
 int SignalTradeIndex(const string signal_id)
 {
-   return EffectiveTradeIndex(trade_index,SignalTradeIndexOverride(signal_id));
+   return EffectiveTradeIndex(trade_index,SignalSettingOverride(signal_trade_index_settings,signal_id));
 }
 
-bool LoadSignalTradeIndices()
+int SignalTakeProfitPoints(const string signal_id)
 {
-   const string path="SignalStartBridge\\"+signal_trade_indices_file;
+   const int points=SignalSettingOverride(signal_tp_points_settings,signal_id);
+   return points<0 ? take_profit_points : points;
+}
+
+bool LoadSignalSettings(const string filename,const string format,SignalSetting &saved[])
+{
+   const string path="SignalStartBridge\\"+filename;
    if(!FileIsExist(path))
    {
-      ArrayFree(signal_trade_index_settings);
+      ArrayFree(saved);
       return true;
    }
    const int file=FileOpen(path,FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ,0,CP_UTF8);
    if(file==INVALID_HANDLE) return false;
-   if(FileSize(file)>192000 || FileReadString(file)!=ReceiverIdentity()+"\tSIGNALINDEX1")
+   if(FileSize(file)>192000 || FileReadString(file)!=ReceiverIdentity()+"\t"+format)
    { FileClose(file); return false; }
 
-   SignalTradeIndexSetting settings[];
+   SignalSetting settings[];
    string fields[];
    bool complete=false;
    while(!FileIsEnding(file))
@@ -63,45 +70,43 @@ bool LoadSignalTradeIndices()
       const string line=FileReadString(file);
       if(line=="END") { complete=FileIsEnding(file); break; }
       const int size=ArraySize(settings);
-      int threshold=0;
-      if(size>=MAX_SIGNAL_TRADE_INDICES ||
+      int value=0;
+      if(size>=MAX_SIGNAL_OVERRIDES ||
          StringSplit(line,'\t',fields)!=2 || StringLen(fields[0])>19 || !CopyNumberField(fields[0]) ||
-         !ReadPanelWholeNumber(fields[1],threshold) || FindSignalTradeIndex(settings,fields[0])>=0 ||
+         !ReadPanelWholeNumber(fields[1],value) || FindSignalSetting(settings,fields[0])>=0 ||
          ArrayResize(settings,size+1,32)!=size+1) break;
       settings[size].signal_id=fields[0];
-      settings[size].threshold=threshold;
+      settings[size].value=value;
    }
    FileClose(file);
-   return complete && ArraySwap(signal_trade_index_settings,settings);
+   return complete && ArraySwap(saved,settings);
 }
 
-bool SaveSignalTradeIndex(const string signal_id,const int threshold)
+bool SaveSignalSetting(const string filename,const string format,SignalSetting &saved[],const string signal_id,const int value)
 {
-   const int index=FindSignalTradeIndex(signal_trade_index_settings,signal_id);
-   if((index<0 && threshold<0) || (index>=0 && signal_trade_index_settings[index].threshold==threshold))
-      return true;
-   SignalTradeIndexSetting settings[];
-   const int size=ArraySize(signal_trade_index_settings);
+   if(SignalSettingOverride(saved,signal_id)==value) return true;
+   const int index=FindSignalSetting(saved,signal_id);
+   SignalSetting settings[];
+   const int size=ArraySize(saved);
    if(ArrayResize(settings,size)!=size) return false;
-   for(int i=0;i<size;i++) settings[i]=signal_trade_index_settings[i];
-   if(threshold<0)
+   for(int i=0;i<size;i++) settings[i]=saved[i];
+   if(value<0)
    {
       if(!ArrayRemove(settings,index,1)) return false;
    }
-   else if(index>=0) settings[index].threshold=threshold;
+   else if(index>=0) settings[index].value=value;
    else
    {
-      if(size>=MAX_SIGNAL_TRADE_INDICES || ArrayResize(settings,size+1)!=size+1) return false;
+      if(size>=MAX_SIGNAL_OVERRIDES || ArrayResize(settings,size+1)!=size+1) return false;
       settings[size].signal_id=signal_id;
-      settings[size].threshold=threshold;
+      settings[size].value=value;
    }
 
-   string data=ReceiverIdentity()+"\tSIGNALINDEX1\r\n";
+   string data=ReceiverIdentity()+"\t"+format+"\r\n";
    for(int i=0;i<ArraySize(settings);i++)
-      data+=settings[i].signal_id+"\t"+(string)settings[i].threshold+"\r\n";
-   const bool exists=FileIsExist("SignalStartBridge\\"+signal_trade_indices_file);
-   return WriteBridgeFile(signal_trade_indices_file,data+"END\r\n",exists) &&
-          ArraySwap(signal_trade_index_settings,settings);
+      data+=settings[i].signal_id+"\t"+(string)settings[i].value+"\r\n";
+   const bool exists=FileIsExist("SignalStartBridge\\"+filename);
+   return WriteBridgeFile(filename,data+"END\r\n",exists) && ArraySwap(saved,settings);
 }
 
 bool ReadPanelLots(string value,double &result)

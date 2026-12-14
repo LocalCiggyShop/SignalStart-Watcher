@@ -43,6 +43,10 @@ const copySources = new Map();
 let copyQueue = Promise.resolve();
 let mt5SourceTimer;
 const directionSources = new Map();
+const mixedDirectionSources = new Map();
+const MIXED_BASELINE_LIMIT = 20;
+const MIXED_BASELINE_AGE = 4 * 60 * 60_000;
+const MIXED_FOLLOWUP_LIMIT = 12;
 const pollCloseSources = new Map();
 const POLL_TRADE_RECHECK_MS = 8000;
 const DIRECTION_SAMPLE_LIMIT = 1000;
@@ -114,6 +118,9 @@ async function readMt5State(destination, receipts = []) {
   for (const [id, source] of pollCloseSources) {
     if (!state.mt5DirectionSignalIds.includes(id) || source.selectionId !== destination.id) pollCloseSources.delete(id);
   }
+  for (const [id, trade] of mixedDirectionSources) {
+    if (!state.mt5DirectionSignalIds.includes(id) || trade.selectionId !== destination.id) mixedDirectionSources.delete(id);
+  }
   const pollMinutes = pollMinutesFromSettings(state.settings);
   const now = Date.now();
   backfillMt5History(selected, now, pollMinutes);
@@ -155,6 +162,11 @@ async function readMt5State(destination, receipts = []) {
     directionFeeds: state.mt5DirectionSignalIds.map(signalId => ({
       signalId, samples: directionSources.get(signalId)?.samples.filter(sample => now - sample.at < DIRECTION_RETENTION_MS) || []
     })),
+    mixedDirectionFeeds: state.mt5DirectionSignalIds.filter(id =>
+      state.signals[id].mixedDirectionBaseline || mixedDirectionSources.has(id)).map(signalId => {
+      const trade = mixedDirectionSources.get(signalId);
+      return { signalId, trade: trade?.checkUntil > now ? trade : null };
+    }),
     pollSchedule: {
       minutes: state.monitoringPaused || !mt5PollDueAt ? 0 : pollMinutes,
       dueAt: state.monitoringPaused ? 0 : mt5PollDueAt,
@@ -238,6 +250,7 @@ function resetCopySources(ids, trades) {
   for (const id of ids) {
     copySources.delete(id);
     pollCloseSources.delete(id);
+    mixedDirectionSources.delete(id);
     delete notes[id];
     delete estimateNotes[id];
   }
@@ -352,6 +365,11 @@ function observeMt5Trades(payload, documentId, tabId) {
         (directionBasketKey(rows) !== polledTrade.basket || directionBasketSymbol(rows) !== polledTrade.symbol ||
           rows.some(row => row.side !== 0 && polledTrade.entries.some(entry => entry.group === row.group)))) {
       interruptPolledTrade(direction, observedAt);
+      void mt5Bridge.publish().catch(console.warn);
+    }
+    const mixed = mixedDirectionSources.get(id);
+    if (mixed && rows && sourceAt > mixed.samples.at(-1).at && !matchesMixedOpening(mixed, rows)) {
+      mixedDirectionSources.delete(id);
       void mt5Bridge.publish().catch(console.warn);
     }
     const existing = state.mt5Trades?.orders || [];
@@ -555,7 +573,7 @@ async function recordEstimateNote(state, id, at, text) {
 }
 
 async function observePolledTrade(signal, stats, capturedAt, {
-  previousSampleAt = 0, previousKeys = [], openingAt = 0, expected
+  previousSampleAt = 0, previousKeys = [], openingAt = 0, expected, mixedEnabled = false
 } = {}) {
   return serializeTradeCopy(async () => {
     const state = await getState();
@@ -578,10 +596,16 @@ async function observePolledTrade(signal, stats, capturedAt, {
     if (source?.selectionId !== selectionId) source = undefined;
     let trade = source?.polledTrade;
     const previous = pollCloseSources.get(id);
+    const currentMixed = mixedDirectionSources.get(id);
+    const mixed = currentMixed?.selectionId === selectionId ? currentMixed : null;
     if (at <= (previous?.at ?? 0) || at <= (source?.lastAt ?? 0))
       return recordEstimateNote(state, id, openingAt, "Estimate refresh superseded by a newer SignalStart observation.");
     const rows = validateCopyRows(stats.copyRows, stats.openTrades);
     if (!rows) {
+      if (mixed) {
+        mixedDirectionSources.delete(id);
+        void mt5Bridge.publish().catch(console.warn);
+      }
       // A partial response for the same count can recover on the next follow-up.
       if (trade && !openingAt && (stats.openTrades == null || stats.openTrades === trade.count)) return;
       if (trade && interruptPolledTrade(source, at)) void mt5Bridge.publish().catch(console.warn);
@@ -589,6 +613,13 @@ async function observePolledTrade(signal, stats, capturedAt, {
       return previousSampleAt ? "incomplete" : undefined;
     }
 
+    const continuedMixed = mixed && mixedEnabled && Number.isFinite(stats.floatingValue) && at <= mixed.checkUntil &&
+      matchesMixedOpening(mixed, rows) ? mixed : null;
+    if (mixed && !continuedMixed) {
+      // Revoke the opening before publishing any closes observed with this changed basket.
+      mixedDirectionSources.delete(id);
+      void mt5Bridge.publish().catch(console.warn);
+    }
     const live = copySources.get(id)?.closeObservation;
     const prior = previous?.selectionId === selectionId && previous.at < at ? previous : null;
     const baseline = live && live.at < at && live.at > (prior?.at ?? 0) ? live : prior;
@@ -602,6 +633,7 @@ async function observePolledTrade(signal, stats, capturedAt, {
     }
     const missing = trade && identifiable ? trade.entries.filter(entry => !openGroups.has(entry.group)) : [];
     candidates.groups.push(...missing.map(entry => entry.group));
+    if (mixed && openGroups && !openGroups.has(mixed.entry.group)) candidates.groups.push(mixed.entry.group);
     const confirmed = await observedMt5Closes(state, id, candidates, rows, at, state.mt5Connection?.copyTrades);
     const closes = updateMt5Closes(state, id, rows, confirmed, at, now);
     if (closes !== state.mt5Trades?.closes && (closes.length || state.mt5Trades?.closes)) {
@@ -612,9 +644,15 @@ async function observePolledTrade(signal, stats, capturedAt, {
     pollCloseSources.set(id, { selectionId, at, rows });
     const basket = directionBasketKey(rows);
     const basketSymbol = directionBasketSymbol(rows);
+    const multiSymbol = mixedEnabled && !basketSymbol && new Set(rows.map(row => row.symbol.toUpperCase())).size > 1;
+    if (mixed || multiSymbol) {
+      await observeMixedOpening(state, signal, source, rows, stats.floatingValue, at,
+        { mixed: continuedMixed, multiSymbol, previousSampleAt, previousKeys, openingAt });
+      if (multiSymbol && !trade) return;
+    }
     if (openingAt && !previousSampleAt)
       await recordEstimateNote(state, id, openingAt, "Estimate skipped. The previous open-trade count was too old or unavailable.");
-    if (previousSampleAt && (!trade || trade.basket !== basket)) {
+    if (previousSampleAt && !multiSymbol && (!trade || trade.basket !== basket)) {
       const added = basketSymbol && addedDirectionRows(rows, previousKeys, signal.openTrades);
       if (!added || !Number.isFinite(stats.floatingValue)) {
         const reason = !basketSymbol ? "The rows must have identifiable trades on the same symbol."
@@ -667,7 +705,8 @@ async function observePolledTrade(signal, stats, capturedAt, {
   });
 }
 
-async function preparePolledOpening(state, signal, source, rows, added, symbol, previousSampleAt, openingAt) {
+async function preparePolledOpening(state, signal, source, rows, added, symbol, previousSampleAt, openingAt,
+  singleOpeningNote = "Opening queued for direction estimation in MT5.") {
   const { id } = signal;
   // A fresh flat-to-one transition in the live feed may already have authorized this position.
   if (rows.length === 1 && source?.samples.some((sample, i, samples) => sample.at >= previousSampleAt &&
@@ -708,10 +747,74 @@ async function preparePolledOpening(state, signal, source, rows, added, symbol, 
   } };
   const entries = newestFirst.map(row => matches.get(row)).filter(Boolean);
   const note = entries.length === 0 ? "Estimate skipped. The new trades had visible sides or could not be identified separately."
-    : added.length === 1 ? "Opening queued for direction estimation in MT5."
+    : added.length === 1 ? singleOpeningNote
     : `${entries.length} of ${added.length} openings queued for direction estimation in MT5.`;
   await recordEstimateNote(state, id, openingAt, note);
   return entries;
+}
+
+async function readMixedDirectionSetting(status) {
+  if (status?.state !== "ready") return false;
+  return mt5Bridge.mixedDirectionEnabled(status).catch(() => false);
+}
+
+function nextMixedBaseline(previous, stats, at, maxGap) {
+  if (!stats.openTrades || !Number.isFinite(stats.floatingValue)) return null;
+  const rows = validateCopyRows(stats.copyRows, stats.openTrades);
+  if (!rows?.every(row => row.group)) return null;
+  const basket = directionBasketKey(rows);
+  const last = previous?.samples?.at(-1)?.at;
+  const samples = previous?.basket === basket && last < at && at - last <= maxGap
+    ? previous.samples.filter(sample => at - sample.at <= MIXED_BASELINE_AGE) : [];
+  return { basket, samples: [...samples, { at, pl: stats.floatingValue }].slice(-MIXED_BASELINE_LIMIT) };
+}
+
+function matchesMixedOpening(trade, rows) {
+  return directionBasketKey(rows) === trade.basket &&
+    rows.some(row => row.group === trade.entry.group && row.side === 0);
+}
+
+async function observeMixedOpening(state, signal, source, rows, pl, at, {
+  mixed, multiSymbol, previousSampleAt, previousKeys, openingAt
+}) {
+  const { id } = signal;
+  if (mixed) {
+    mixed.samples = [...mixed.samples, { at, pl }].slice(-MIXED_FOLLOWUP_LIMIT);
+    void mt5Bridge.publish().catch(console.warn);
+    return;
+  }
+  if (!multiSymbol || !openingAt) return;
+  const skip = reason => recordEstimateNote(state, id, openingAt, `Mixed-symbol estimate skipped. ${reason}`);
+  if (!previousSampleAt || !Number.isFinite(pl) || !rows.every(row => row.group))
+    return skip("A recent complete Open Trades and P/L reading is needed.");
+  const added = addedDirectionRows(rows, previousKeys, signal.openTrades);
+  if (added?.length !== 1 || rows.filter(row => row.group === added[0].group).length !== 1)
+    return skip("Exactly one new trade must be identifiable.");
+  const [candidate] = added;
+  if (candidate.side !== 0) return skip("The new trade has a visible side and can use verified copying.");
+  const oldRows = rows.filter(row => row !== candidate);
+  const oldSymbols = [...new Set(oldRows.map(row => row.symbol.toUpperCase()))].sort();
+  if (oldSymbols.length > 4) return skip("The existing trades span more than four symbols.");
+  const baseline = signal.mixedDirectionBaseline;
+  const maxGap = pollMinutesFromSettings(state.settings) * 60_000 + MT5_DELIVERY_GRACE_MS;
+  const samples = Array.isArray(baseline?.samples) && baseline.basket === directionBasketKey(oldRows) ? baseline.samples.filter(sample =>
+    sample.at < at && at - sample.at <= MIXED_BASELINE_AGE) : [];
+  if (samples.length < oldSymbols.length + 5 || at - samples.at(-1).at > maxGap)
+    return skip("Waiting for enough recent P/L readings from the same existing trades.");
+  let windowMs;
+  try { windowMs = await mt5Bridge.estimateFollowUpMs(state.mt5Status); }
+  catch (error) { return skip(error.message); }
+  if (!windowMs) return skip("Check EstimateFollowUpSeconds in the EA inputs.");
+  const symbol = candidate.symbol.toUpperCase();
+  const [entry] = await preparePolledOpening(state, signal, source, rows, added, symbol, previousSampleAt, openingAt,
+    "Opening queued for mixed-symbol direction estimation in MT5.");
+  if (!entry) return;
+  const next = { mixed: true, selectionId: state.mt5Status.selectionId, basket: directionBasketKey(rows),
+    count: rows.length, symbol, entry, oldSymbols, baseline: samples, samples: [{ at, pl }],
+    opened: at, checkUntil: at + windowMs };
+  mixedDirectionSources.set(id, next);
+  void mt5Bridge.publish().catch(console.warn);
+  schedulePolledTradeCheck(signal, next);
 }
 
 function interruptPolledTrade(source, at, trade = source.polledTrade) {
@@ -723,28 +826,29 @@ function interruptPolledTrade(source, at, trade = source.polledTrade) {
 }
 
 function schedulePolledTradeCheck(signal, trade) {
+  const activeTrade = () => trade.mixed ? mixedDirectionSources.get(signal.id) : directionSources.get(signal.id)?.polledTrade;
   if (!trade || trade.timer || Date.now() + POLL_TRADE_RECHECK_MS >= trade.checkUntil ||
       trade.interrupted) return;
   trade.timer = setTimeout(async () => {
     const current = await getState();
     if (Date.now() >= trade.checkUntil || trade.interrupted ||
-        directionSources.get(signal.id)?.polledTrade !== trade || !current.mt5DirectionSignalIds.includes(signal.id)) return;
+        activeTrade() !== trade || !current.mt5DirectionSignalIds.includes(signal.id)) return;
     try {
       const checkedAt = observationTime();
       const stats = await fetchWatchedStats(signal.url, { includeCopyRows: true, includeHistory: false });
       trade.timer = undefined;
-      if (directionSources.get(signal.id)?.polledTrade !== trade) return;
+      if (activeTrade() !== trade) return;
       if (stats.openTrades !== trade.count && validateCopyRows(stats.copyRows, stats.openTrades)) {
         // A complete follow-up can see a close between regular polls. Commit that count so
         // the next opening is compared with the trades that were actually still open.
-        await savePolledSignal(signal, stats, checkedAt, { monitorTrade: true, historyChecked: false });
+        await savePolledSignal(signal, stats, checkedAt, { monitorTrade: true, historyChecked: false, mixedEnabled: !!trade.mixed });
       } else {
-        await observePolledTrade(signal, stats, checkedAt);
+        await observePolledTrade(signal, stats, checkedAt, { mixedEnabled: !!trade.mixed });
       }
     } catch (error) {
       console.warn("SignalStart trade follow-up failed", error);
     } finally {
-      if (directionSources.get(signal.id)?.polledTrade === trade) {
+      if (activeTrade() === trade) {
         if (trade.timer === timer) trade.timer = undefined;
         schedulePolledTradeCheck(signal, trade);
       }
@@ -1206,7 +1310,7 @@ function pollAll() {
 }
 
 async function runPollAll() {
-  const { signals, monitoringPaused, mt5DirectionSignalIds } = await getState();
+  const { signals, monitoringPaused, mt5DirectionSignalIds, mt5Status } = await getState();
   const directionIds = new Set(mt5DirectionSignalIds);
   if (monitoringPaused) return;
   const watched = enabledSignals(signals);
@@ -1215,9 +1319,10 @@ async function runPollAll() {
     await syncWatchingRuntime();
     return;
   }
+  const mixedEnabled = directionIds.size > 0 && await readMixedDirectionSetting(mt5Status);
   for (let index = 0; index < watched.length; index += 3) {
     if ((await getState()).monitoringPaused) break;
-    await Promise.all(watched.slice(index, index + 3).map(signal => pollSignal(signal, directionIds.has(signal.id))));
+    await Promise.all(watched.slice(index, index + 3).map(signal => pollSignal(signal, directionIds.has(signal.id), mixedEnabled)));
   }
 }
 
@@ -1262,7 +1367,7 @@ async function panelDirectionSample(stats, at) {
   return { at, symbol, key, groups, pl: stats.floatingValue };
 }
 
-function observePolledCount(signal, stats, settings, at, expected) {
+function observePolledCount(signal, stats, settings, at, expected, mixedEnabled = false) {
   const count = expected?.openTrades ?? stats.openTrades;
   const openingAt = Number.isSafeInteger(signal.openTrades) && count > signal.openTrades
     ? Math.floor(expected?.openTradesSampleAt ?? at) : 0;
@@ -1273,21 +1378,23 @@ function observePolledCount(signal, stats, settings, at, expected) {
     openingAt > previousAt && openingAt - previousAt <= maxAge;
   const previousKeys = signal.openTradeKeys?.length === signal.openTrades ? signal.openTradeKeys : [];
   return observePolledTrade(signal, stats, at, {
-    previousSampleAt: opening ? previousAt : 0, previousKeys, openingAt, expected
+    previousSampleAt: opening ? previousAt : 0, previousKeys, openingAt, expected, mixedEnabled
   }).catch(console.warn);
 }
 
 async function recheckMt5Opening(signal, updated, settings) {
   const openingAt = Math.floor(updated.openTradesSampleAt);
   try {
-    if (!(await getState()).mt5DirectionSignalIds.includes(signal.id)) return;
+    const { mt5DirectionSignalIds, mt5Status } = await getState();
+    if (!mt5DirectionSignalIds.includes(signal.id)) return;
+    const mixedEnabled = await readMixedDirectionSetting(mt5Status);
     if (Date.now() - openingAt >= COPY_SOURCE_TIMEOUT) {
       await observePolledCount(signal, {}, settings, observationTime(), updated);
       return;
     }
     // Confirm the opening before the next scheduled poll can replace its baseline.
     const stats = await fetchWatchedStats(signal.url, { includeCopyRows: true, includeHistory: false });
-    await observePolledCount(signal, stats, settings, observationTime(), updated);
+    await observePolledCount(signal, stats, settings, observationTime(), updated, mixedEnabled);
   } catch (error) {
     if (error.name === "AbortError") return;
     await serializeTradeCopy(async () => {
@@ -1298,7 +1405,7 @@ async function recheckMt5Opening(signal, updated, settings) {
   }
 }
 
-async function savePolledSignal(signal, stats, startedAt, { monitorTrade, historyChecked = true }) {
+async function savePolledSignal(signal, stats, startedAt, { monitorTrade, historyChecked = true, mixedEnabled = false }) {
   const panelSample = monitorTrade ? await panelDirectionSample(stats, Date.now()) : null;
   await updateSignals((currentSignals, settings, afterSave, paused) => {
     if (paused) return { save: false };
@@ -1308,9 +1415,16 @@ async function savePolledSignal(signal, stats, startedAt, { monitorTrade, histor
     if (!updated) return { save: false };
     if (monitorTrade && updated.openTradesSampleAt === startedAt) {
       updated.panelDirection = updated.floatingSampleAt === startedAt ? panelSample : null;
+      if (mixedEnabled) {
+        const maxGap = pollMinutesFromSettings(settings) * 60_000 + MT5_DELIVERY_GRACE_MS;
+        updated.mixedDirectionBaseline = updated.floatingSampleAt === startedAt
+          ? nextMixedBaseline(current.mixedDirectionBaseline, stats, Math.floor(startedAt), maxGap) : null;
+      } else if (current.mixedDirectionBaseline) {
+        delete updated.mixedDirectionBaseline;
+      }
       const notificationTasks = afterSave.splice(0);
       afterSave.push(() => Promise.all([
-        observePolledCount(current, stats, settings, startedAt).then(status =>
+        observePolledCount(current, stats, settings, startedAt, undefined, mixedEnabled).then(status =>
           status === "incomplete" && recheckMt5Opening(current, updated, settings)),
         ...notificationTasks.map(task => task())
       ]));
@@ -1320,11 +1434,11 @@ async function savePolledSignal(signal, stats, startedAt, { monitorTrade, histor
   });
 }
 
-async function pollSignal(signal, monitorTrade) {
+async function pollSignal(signal, monitorTrade, mixedEnabled) {
   const startedAt = observationTime();
   try {
     const stats = await fetchWatchedStats(signal.url, { includeCopyRows: monitorTrade });
-    await savePolledSignal(signal, stats, startedAt, { monitorTrade });
+    await savePolledSignal(signal, stats, startedAt, { monitorTrade, mixedEnabled });
   } catch (error) {
     if (error.name === "AbortError") return;
     await updateSignals((currentSignals, settings, afterSave, paused) => {
@@ -1446,6 +1560,10 @@ async function handleLiveStats(payload) {
     if (!signal || signal.enabled === false) return { save: false };
     const updated = applyStats(signal, payload, settings, "live", afterSave);
     if (!updated) return { save: false };
+    if (updated.mixedDirectionBaseline && (updated.openTrades !== signal.openTrades ||
+        JSON.stringify(updated.openTradeKeys) !== JSON.stringify(signal.openTradeKeys))) {
+      delete updated.mixedDirectionBaseline;
+    }
     if (mt5Bridge && Number.isSafeInteger(signal.openTrades) && updated.openTrades > signal.openTrades) {
       const notifications = afterSave.splice(0);
       afterSave.push(() => Promise.all([recheckMt5Opening(signal, updated, settings), ...notifications.map(task => task())]));

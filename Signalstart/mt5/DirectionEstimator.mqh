@@ -3,6 +3,11 @@
 enum PaperDirectionEvent { PAPER_NONE, PAPER_OPENED, PAPER_ESTIMATED, PAPER_PANEL_DIRECTION, PAPER_CLOSED, PAPER_INTERRUPTED };
 const long DirectionSampleFreshMs=30000;
 
+bool PolledOpeningWithinFollowUp(const long source_at,const long checked_at,const long follow_up_ms)
+{
+   return source_at>0 && checked_at-source_at<=follow_up_ms;
+}
+
 int DirectionFromMoves(const double previous_pl,const double pl,const double previous_price,const double price)
 {
    const double pl_move=pl-previous_pl,price_move=price-previous_price;

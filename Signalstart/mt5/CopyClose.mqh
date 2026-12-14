@@ -242,7 +242,7 @@ void ProcessTradeCloses(const bool new_only)
             {
                const CopyOrder entry=estimates[j].entries[k].order;
                if(entry.close_group!=requests[i].id || entry.at>=requests[i].at ||
-                  estimates[j].cycle.OpenedAt()!=entry.at) continue;
+                  EstimateOpeningTime(estimates[j])!=entry.at) continue;
                ResetEstimate(estimates[j]);
                break;
             }
