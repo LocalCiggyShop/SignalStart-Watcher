@@ -2,6 +2,13 @@
 #define SIGNALSTART_DIRECTION_ESTIMATOR
 enum PaperDirectionEvent { PAPER_NONE, PAPER_OPENED, PAPER_ESTIMATED, PAPER_PANEL_DIRECTION, PAPER_CLOSED, PAPER_INTERRUPTED };
 const long DirectionSampleFreshMs=30000;
+const long DirectionQuotePreferredAgeMs=3000;
+const long DirectionQuoteMaxAgeMs=8000;
+
+double DirectionQuoteMidpoint(const long age,const double bid,const double ask)
+{
+   return age>=0 && age<=DirectionQuoteMaxAgeMs && bid>0 && ask>=bid ? (bid+ask)/2 : 0;
+}
 
 bool PolledOpeningWithinFollowUp(const long source_at,const long checked_at,const long follow_up_ms)
 {

@@ -1,5 +1,5 @@
 #property strict
-#property version "1.04"
+#property version "1.05"
 #property description "Local SignalStart panel, mirrored alerts and individual trade copying."
 #include <Trade/Trade.mqh>
 #include "AutoTradeRules.mqh"
@@ -18,8 +18,9 @@ input group "Estimated orders"
 input bool   CopyEstimatesOnStartup=true;
 input int    EstimateStopLossPoints=0;
 input int    EstimateUpdateSeconds=30;
-input int    EstimateFollowUpSeconds=270;
-input bool   InferMultiplePositionsDirection=false;
+input int    EstimateFollowUpSeconds=800;
+
+const bool mixed_direction_enabled=false;
 
 struct BridgeSignal
 {
@@ -54,9 +55,12 @@ bool phone_issue=false;
 enum PanelLabelId
 {
    PANEL_TITLE, PANEL_CONNECTION, PANEL_SIGNAL_LABEL, PANEL_SYMBOL_LABEL, PANEL_BROKER_LABEL, PANEL_ROW_INDEX_LABEL, PANEL_ROW_TP_LABEL, PANEL_PL_LABEL, PANEL_COUNT_LABEL, PANEL_PREDICTION_LABEL, PANEL_COPY_LABEL,
-   PANEL_EMPTY, PANEL_PAGE, PANEL_ORDER_LABEL, PANEL_ORDER, PANEL_INTERVAL, PANEL_UPDATE,
-   PANEL_ESTIMATE_LABEL, PANEL_ESTIMATE, PANEL_TRADE_INDEX, PANEL_SYMBOL_MAP, PANEL_TP_POINTS, PANEL_FIXED_LOTS,
-   PANEL_SETTINGS_STATUS, PANEL_FIRST_ROW
+   PANEL_EMPTY, PANEL_PAGE, PANEL_ORDER, PANEL_INTERVAL, PANEL_UPDATE,
+   PANEL_ESTIMATE, PANEL_TRADE_INDEX, PANEL_SYMBOL_MAP, PANEL_TP_POINTS, PANEL_FIXED_LOTS,
+   PANEL_SETTINGS_STATUS, PANEL_MARK, PANEL_SIGNALS_HEADING, PANEL_TRADE_HEADING,
+   PANEL_MAP_HEADER, PANEL_MAP_PAGE,
+   PANEL_SUMMARY_PL_LABEL, PANEL_SUMMARY_OPEN_LABEL, PANEL_SUMMARY_SIGNALS_LABEL, PANEL_SUMMARY_ESTIMATES_LABEL,
+   PANEL_SUMMARY_PL, PANEL_SUMMARY_OPEN, PANEL_SUMMARY_SIGNALS, PANEL_SUMMARY_ESTIMATES, PANEL_FIRST_ROW
 };
 
 #define PANEL_TRADE_COLUMNS 7
@@ -71,13 +75,15 @@ struct PanelLabelState
 
 PanelLabelState panel_labels[PANEL_FIRST_ROW+PANEL_ROWS_MAX*PANEL_TRADE_COLUMNS];
 bool panel_changed=false;
-int panel_width=0,panel_height=0,panel_controls_y=0;
+int panel_width=0,panel_height=0,panel_controls_y=0,panel_drawn_rows=0;
+bool panel_short_chart=false,panel_summary=false;
 int panel_page=0,panel_page_count=1;
-bool panel_has_paging=false;
+bool panel_has_paging=false,panel_estimate_enabled=false;
 const string signal_index_edit="signal_index_",signal_tp_edit="signal_tp_";
 string visible_index_edits[PANEL_ROWS_MAX];
 double panel_scale=1.0;
 string panel_settings_status="",panel_settings_details="";
+long panel_settings_until=0;
 int active_check_seconds=60;
 int bridge_timer_seconds=0;
 long next_receiver_check=0,next_estimate_check=0,next_schedule_check=0;
@@ -92,22 +98,26 @@ struct BridgeLogEntry { string message; ulong at; };
 BridgeLogEntry recent_bridge_issues[256];
 int next_bridge_issue=0;
 
-void LogBridgeIssue(const string context,const string reason,const int error=0)
+void LogBridgeMessage(const string message,const string details="")
 {
-   const string message=context+" | "+reason+(error!=0 ? " | MT5 error "+(string)error : "");
    const ulong now=GetTickCount64();
    for(int i=0;i<ArraySize(recent_bridge_issues);i++)
    {
       if(recent_bridge_issues[i].message!=message) continue;
       if(now-recent_bridge_issues[i].at<60000) return;
       recent_bridge_issues[i].at=now;
-      Print("SignalStart issue | ",message);
+      Print("SignalStart ",message,details);
       return;
    }
    recent_bridge_issues[next_bridge_issue].message=message;
    recent_bridge_issues[next_bridge_issue].at=now;
    next_bridge_issue=(next_bridge_issue+1)%ArraySize(recent_bridge_issues);
-   Print("SignalStart issue | ",message);
+   Print("SignalStart ",message,details);
+}
+
+void LogBridgeIssue(const string context,const string reason,const int error=0)
+{
+   LogBridgeMessage("issue | "+context+" | "+reason+(error!=0 ? " | MT5 error "+(string)error : ""));
 }
 
 bool Fresh(const long at)
@@ -528,7 +538,9 @@ void ProcessTradeQueue(const bool estimate_only=false)
    FileClose(lock);
 }
 
-const color PANEL_SURFACE=C'20,29,43', PANEL_BORDER=C'49,65,83';
+const color PANEL_SURFACE=C'15,21,29', PANEL_BORDER=C'54,70,86';
+const color PANEL_CARD=C'20,29,39', PANEL_HEADER=C'34,47,61', PANEL_BUTTON=C'39,56,73';
+const color PANEL_BLUE=C'44,124,216', PANEL_ACCENT=C'80,157,239';
 const color PANEL_TEXT=C'239,244,250', PANEL_MUTED=C'161,177,196', PANEL_GOOD=C'103,225,180';
 const color PANEL_INDEX_NEAR=C'200,111,31';
 const color PANEL_WARN=C'255,204,119', PANEL_BAD=C'255,144,151';
@@ -538,25 +550,25 @@ int PanelPixels(const int units) { return (int)MathRound(units*panel_scale); }
 int PanelWidth()
 {
    const long available=ChartGetInteger(0,CHART_WIDTH_IN_PIXELS)-PanelX-8;
-   return (int)MathMax(PanelPixels(320),MathMin(PanelPixels(820),available));
+   return (int)MathMax(PanelPixels(320),MathMin(PanelPixels(1120),available));
 }
 
 void PanelBox(const string key,const int x,const int y,const int width,const int height,
-              const color fill,const bool create)
+              const color fill,const bool create,const bool border=true)
 {
    const string name=prefix+key;
    if(create)
    {
       ObjectCreate(0,name,OBJ_RECTANGLE_LABEL,0,0,0);
       ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
-      ObjectSetInteger(0,name,OBJPROP_XDISTANCE,PanelX+x);
       ObjectSetInteger(0,name,OBJPROP_BGCOLOR,fill);
-      ObjectSetInteger(0,name,OBJPROP_COLOR,PANEL_BORDER);
+      ObjectSetInteger(0,name,OBJPROP_COLOR,border ? PANEL_BORDER : fill);
       ObjectSetInteger(0,name,OBJPROP_BORDER_TYPE,BORDER_FLAT);
       ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
       ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
       ObjectSetString(0,name,OBJPROP_TOOLTIP,"\n");
    }
+   ObjectSetInteger(0,name,OBJPROP_XDISTANCE,PanelX+x);
    ObjectSetInteger(0,name,OBJPROP_YDISTANCE,PanelY+PanelPixels(y));
    ObjectSetInteger(0,name,OBJPROP_YSIZE,PanelPixels(height));
    ObjectSetInteger(0,name,OBJPROP_XSIZE,width);
@@ -591,11 +603,11 @@ void DrawPanelButton(const string key,const int x,const int y,const int width,co
    panel_changed=true;
 }
 
-void DrawEstimateButton(const int x,const int width,const bool create)
+void DrawEstimateButton(const int x,const int y,const int width,const bool create)
 {
-   DrawPanelButton("estimated_trade",x,panel_controls_y,width,estimate_auto_trade ? "Copy Estimates: On" : "Copy Estimates: Off",
+   DrawPanelButton("estimated_trade",x,y,width,estimate_auto_trade ? "Copy Estimates: On" : "Copy Estimates: Off",
                    "Toggle new estimated entries. Existing copies can still follow confirmed source closes.",
-                   estimate_auto_trade ? C'34,88,70' : C'41,61,83',create);
+                   estimate_auto_trade ? C'34,88,70' : PANEL_BUTTON,create);
 }
 
 void DrawTradeEdit(const string field,const int x,const int y,const int width,const string text,
@@ -607,7 +619,7 @@ void DrawTradeEdit(const string field,const int x,const int y,const int width,co
       if(!ObjectCreate(0,name,OBJ_EDIT,0,0,0)) return;
       ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
       ObjectSetInteger(0,name,OBJPROP_YSIZE,PanelPixels(22));
-      ObjectSetInteger(0,name,OBJPROP_BGCOLOR,C'27,39,55');
+      ObjectSetInteger(0,name,OBJPROP_BGCOLOR,C'29,40,52');
       ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,PANEL_BORDER);
       ObjectSetInteger(0,name,OBJPROP_COLOR,PANEL_TEXT);
       ObjectSetInteger(0,name,OBJPROP_FONTSIZE,9);
@@ -657,7 +669,8 @@ string FitPanelText(const string text,const string font,const int size,const int
 }
 
 void PanelLabel(const int id,const string text,const int x,const int y,const int width,
-                const color ink,const int size=10,const bool emphasis=false,const bool right=false,const string details="")
+                const color ink,const int size=10,const bool emphasis=false,const bool right=false,const string details="",
+                const bool center_vertically=false)
 {
    const string name=prefix+"label_"+(string)id;
    const string font=emphasis ? "Segoe UI Semibold" : "Segoe UI";
@@ -666,7 +679,9 @@ void PanelLabel(const int id,const string text,const int x,const int y,const int
    {
       if(!ObjectCreate(0,name,OBJ_LABEL,0,0,0)) return;
       ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
-      ObjectSetInteger(0,name,OBJPROP_ANCHOR,right ? ANCHOR_RIGHT_UPPER : ANCHOR_LEFT_UPPER);
+      const ENUM_ANCHOR_POINT anchor=right ? (center_vertically ? ANCHOR_RIGHT : ANCHOR_RIGHT_UPPER)
+                                           : (center_vertically ? ANCHOR_LEFT : ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0,name,OBJPROP_ANCHOR,anchor);
       ObjectSetInteger(0,name,OBJPROP_FONTSIZE,size);
       ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
       ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
@@ -855,83 +870,144 @@ void DrawPanel()
 {
    const int width=PanelWidth();
    const bool narrow=width<PanelPixels(740),compact=width<PanelPixels(455);
-   const int padding=PanelPixels(compact ? 10 : 14),end=width-padding,content=end-padding;
+   const int padding=PanelPixels(compact ? 14 : narrow ? 16 : 24),end=width-padding,content=end-padding;
+   const int cell_padding=PanelPixels(narrow ? 3 : 12);
+   const int table_left=padding+cell_padding,table_right=end-cell_padding;
    const int extra=(int)MathMax(0,width-PanelPixels(740));
-   const int gap=PanelPixels(compact ? 4 : 6);
+   const int gap=PanelPixels(compact ? 4 : narrow ? 6 : 9);
    const int copy_width=PanelPixels(compact ? 31 : narrow ? 56 : 72)+extra*22/100;
    const int open_width=PanelPixels(compact ? 27 : narrow ? 30 : 32);
    const int pl_width=PanelPixels(compact ? 35 : narrow ? 57 : 64)+extra*8/100;
-   const int direction_width=PanelPixels(compact ? 29 : narrow ? 49 : 74)+extra*7/100;
-   const int row_index_width=PanelPixels(compact ? 36 : narrow ? 63 : 72)+extra*6/100;
-   const int row_tp_width=PanelPixels(compact ? 38 : 61)+extra*5/100;
+   const int direction_width=PanelPixels(narrow ? 49 : 74)+extra*7/100;
+   const int row_index_width=(PanelPixels(compact ? 36 : narrow ? 63 : 72)+extra*6/100)/2;
+   const int row_tp_width=(PanelPixels(compact ? 38 : 61)+extra*5/100)/2;
    const int broker_width=PanelPixels(compact ? 40 : narrow ? 75 : 96)+extra*9/100;
    const int symbol_width=narrow ? broker_width : PanelPixels(64)+extra*8/100;
-   const int direction_edge=end-copy_width-gap,open_edge=direction_edge-direction_width-gap;
+   const int direction_edge=table_right-copy_width-gap,open_edge=direction_edge-direction_width-gap;
    const int pl_edge=open_edge-open_width-gap,tp_left=pl_edge-pl_width-gap-row_tp_width;
    const int index_left=tp_left-gap-row_index_width;
    const int index_gap=gap+PanelPixels(compact ? 4 : 10);
    const int broker_edge=index_left-index_gap,symbol_edge=narrow ? broker_edge : broker_edge-broker_width-gap;
-   const int name_width=symbol_edge-padding-symbol_width-gap;
+   const int name_width=symbol_edge-table_left-symbol_width-gap;
    const bool have_legacy=!panel_signals_available && snapshot_available && selected;
    const int count=panel_signals_available ? ArraySize(panel_signals) : have_legacy ? 1 : 0;
    const int available=(int)((ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS)-PanelY)/panel_scale);
-   const int row_height=narrow ? 31 : 28;
-   const int map_row_spacing=25,map_extra_height=(SYMBOL_MAP_ROWS-2)*map_row_spacing;
-   const int rows_per_page=(int)MathMax(1,MathMin(PANEL_ROWS_MAX,
-      (available-337-map_extra_height-(estimate_auto_trade ? 21 : 0))/row_height));
+   const bool split=width>=PanelPixels(640);
+   const bool short_chart=!split && available<724;
+   const int row_height=short_chart ? 30 : narrow ? 36 : 34;
+   const int card_gap=PanelPixels(16),inset=PanelPixels(compact ? 8 : narrow ? 9 : 13);
+   const int section_gap=short_chart ? 10 : 16;
+   const int section_left=padding-inset,section_right=end+inset,section_width=section_right-section_left;
+   const int trade_width=split ? (section_width-card_gap)*43/100 : section_width;
+   const int trade_right=section_left+trade_width-inset;
+   const int map_left=split ? section_left+trade_width+card_gap : section_left;
+   const int map_width=section_right-map_left;
+   const int map_row_spacing=short_chart ? 23 : 30;
+   const int map_edits_top=short_chart ? 44 : 62;
+   const int map_height=map_edits_top+SYMBOL_MAP_ROWS*map_row_spacing+(short_chart ? 2 : 32);
+   const int heading_top=short_chart ? 5 : 9;
+   const int setting_top=short_chart ? 27 : 37,setting_step=short_chart ? 25 : 30;
+   const int action_top=setting_top+3*setting_step+5;
+   const int trade_height=action_top+(short_chart ? 42 : 52),map_offset=split ? 0 : trade_height+section_gap;
+   const int controls_height=(int)MathMax(trade_height,map_offset+map_height);
+   const int footer_height=narrow ? (estimate_auto_trade ? 64 : 47) : 42;
+   const int title_top=short_chart ? 12 : 17,signals_base=short_chart ? 42 : 58;
+   const int tile_top=signals_base,tile_height=short_chart ? 47 : 58;
+   const int summary_space=tile_height+section_gap;
+   const int table_offset=short_chart ? 26 : 38,header_height=short_chart ? 23 : 28;
+   const int table_top_padding=short_chart ? 0 : 5;
+   const int table_tail=short_chart ? 10 : 14,paging_tail=short_chart ? 40 : 48;
+   const int bare_overhead=signals_base+table_offset+header_height+table_top_padding+paging_tail+2*section_gap+controls_height+footer_height;
+   const bool summary=available>=bare_overhead+summary_space+row_height;
+   const int signals_top=signals_base+(summary ? summary_space : 0),table_header=signals_top+table_offset,first_row=table_header+header_height+table_top_padding;
+   const int header_top=table_header-3,header_center=header_top+header_height/2;
+   const int fixed_height=bare_overhead+(summary ? summary_space : 0);
+   int rows_per_page=(int)MathMax(1,MathMin(PANEL_ROWS_MAX,(available-fixed_height)/row_height));
+   if(count<=PANEL_ROWS_MAX && fixed_height+row_height*(int)MathMax(1,count)-(paging_tail-table_tail)<=available)
+      rows_per_page=(int)MathMax(rows_per_page,count);
    panel_page_count=(int)MathMax(1,(count+rows_per_page-1)/rows_per_page);
    panel_page=(int)MathMin(panel_page,panel_page_count-1);
    const bool paging=panel_page_count>1;
    const int rows=(int)MathMin(rows_per_page,count-panel_page*rows_per_page);
-   const int rows_end=56+row_height*(int)MathMax(1,rows);
-   const int controls=rows_end+(paging ? 40 : 10);
-   const int footer=controls+193+map_extra_height;
-   const int height=footer+(estimate_auto_trade ? 69 : 48);
-   const int estimate_width=(content-gap+1)/2;
-   const int refresh_width=PanelPixels(61),status_edge=end-refresh_width-gap;
-   const int title_width=PanelPixels(narrow ? 82 : 96);
-   const int setting_label_width=PanelPixels(compact ? 121 : 154),index_width=PanelPixels(74),apply_width=PanelPixels(56);
-   const int map_top=controls+113;
+   const int rows_end=first_row+row_height*(int)MathMax(1,rows);
+   const int signals_end=rows_end+(paging ? paging_tail : table_tail);
+   const int controls=signals_end+section_gap,map_top=controls+map_offset;
+   const int footer=controls+controls_height+section_gap,height=footer+footer_height;
+   const int refresh_width=PanelPixels(70),status_edge=end-refresh_width-gap;
+   const int title_width=PanelPixels(96),title_x=padding+PanelPixels(21);
+   const int setting_label_width=PanelPixels(compact ? 121 : 145),index_width=PanelPixels(74),apply_width=PanelPixels(62);
    const int map_arrow_width=PanelPixels(28), map_nav_width=2*map_arrow_width+gap;
-   const bool resize=width!=panel_width || height!=panel_height || controls!=panel_controls_y;
+   const int map_x=map_left+inset,map_content=end-map_x,map_nav_y=map_top+(short_chart ? 3 : map_height-33);
+   const int map_nav_x=short_chart ? end-map_nav_width : map_x;
+   const int map_page_x=short_chart ? map_x+PanelPixels(118) : map_x+map_nav_width+gap;
+   const int map_page_width=(short_chart ? map_nav_x-gap : end)-map_page_x;
+   const int tile_gap=PanelPixels(compact ? 8 : 14);
+   const int tile_width=(section_width-3*tile_gap)/4;
+   const bool create=panel_width==0;
+   const bool resize=width!=panel_width || height!=panel_height || controls!=panel_controls_y ||
+      short_chart!=panel_short_chart || summary!=panel_summary;
    if(resize)
    {
-      PanelBox("background",0,0,width,height,PANEL_SURFACE,panel_width==0);
-      PanelBox("metrics_rule",padding,51,content,1,PANEL_BORDER,panel_width==0);
-      PanelBox("footer_rule",padding,footer-6,content,1,PANEL_BORDER,panel_width==0);
+      PanelBox("background",0,0,width,height,PANEL_SURFACE,create);
+      PanelBox("signals_card",section_left,signals_top,section_width,signals_end-signals_top,PANEL_CARD,create);
+      PanelBox("metrics_rule",section_left+inset,header_top,section_width-2*inset,header_height,PANEL_HEADER,create,false);
+      PanelBox("trade_card",section_left,controls,trade_width,trade_height,PANEL_CARD,create);
+      PanelBox("map_card",map_left,map_top,map_width,map_height,PANEL_CARD,create);
+      PanelBox("map_header",map_x,map_top+(short_chart ? 26 : 32),map_content,short_chart ? 18 : 24,PANEL_HEADER,create,false);
+      PanelBox("footer_rule",0,footer,width,footer_height,PANEL_CARD,create);
+      for(int i=0;i<4;i++)
+      {
+         const string key="summary_"+(string)i;
+         PanelBox(key,section_left+i*(tile_width+tile_gap),tile_top,tile_width,tile_height,PANEL_CARD,create);
+         ObjectSetInteger(0,prefix+key,OBJPROP_TIMEFRAMES,summary ? OBJ_ALL_PERIODS : OBJ_NO_PERIODS);
+      }
       panel_controls_y=controls;
-      DrawEstimateButton(end-estimate_width,estimate_width,panel_width==0);
-      DrawPanelButton("refresh",end-refresh_width,6,refresh_width,"Refresh",
-                      "Read the latest data from the shared folder. Orders follow the receiver interval.",C'41,61,83',panel_width==0);
-      DrawTradeEdit("trade_index",padding+setting_label_width,controls+32,index_width,(string)trade_index,
-                    "Default for signals with an empty Trade Index box. Zero allows every eligible trade.",panel_width==0);
-      DrawTradeEdit("tp_points",padding+setting_label_width,controls+59,index_width,(string)take_profit_points,
-                    "Default for signals with an empty TP Points box. Zero leaves TP unset.",panel_width==0);
-      DrawTradeEdit("fixed_lots",padding+setting_label_width,controls+86,index_width,PanelLotsText(fixed_lots),
-                    "Fixed lot size for new estimated orders. Zero pauses estimated entries.",panel_width==0);
-      DrawPanelButton("apply_trade_settings",end-apply_width,controls+30,apply_width,"Apply",
-                      "Save Default Trade Index, TakeProfit (Points), Fixed Lots and Symbol Map.",C'41,61,83',panel_width==0);
-      DrawPanelButton("symbol_map_prev",end-map_nav_width,map_top,map_arrow_width,"‹",
-                      "Previous Symbol Map page",C'41,61,83',panel_width==0);
-      DrawPanelButton("symbol_map_next",end-map_arrow_width,map_top,map_arrow_width,"›",
-                      "Next Symbol Map page. At the end, open a new page.",C'41,61,83',panel_width==0);
+      DrawPanelButton("refresh",end-refresh_width,title_top-3,refresh_width,"Refresh",
+                      "Read the latest data from the shared folder. Orders follow the receiver interval.",PANEL_BUTTON,create);
+      DrawTradeEdit("trade_index",padding+setting_label_width,controls+setting_top,index_width,(string)trade_index,
+                    "Default for signals with an empty Trade Index box. Zero allows every eligible trade.",create);
+      DrawTradeEdit("tp_points",padding+setting_label_width,controls+setting_top+setting_step,index_width,(string)take_profit_points,
+                    "Default for signals with an empty TP Points box. Zero leaves TP unset.",create);
+      DrawTradeEdit("fixed_lots",padding+setting_label_width,controls+setting_top+2*setting_step,index_width,PanelLotsText(fixed_lots),
+                    "Fixed lot size for new estimated orders. Zero pauses estimated entries.",create);
+      DrawPanelButton("apply_trade_settings",trade_right-apply_width,controls+action_top,apply_width,"Apply",
+                      "Save Default Trade Index, TakeProfit (Points), Fixed Lots and Symbol Map.",PANEL_BLUE,create);
+      DrawPanelButton("symbol_map_prev",map_nav_x,map_nav_y,map_arrow_width,"‹",
+                      "Previous Symbol Map page",PANEL_BUTTON,create);
+      DrawPanelButton("symbol_map_next",map_nav_x+map_nav_width-map_arrow_width,map_nav_y,map_arrow_width,"›",
+                      "Next Symbol Map page. At the end, open a new page.",PANEL_BUTTON,create);
       ObjectSetInteger(0,prefix+"symbol_map_prev",OBJPROP_YSIZE,PanelPixels(20));
       ObjectSetInteger(0,prefix+"symbol_map_next",OBJPROP_YSIZE,PanelPixels(20));
       for(int row=0;row<SYMBOL_MAP_ROWS;row++)
-         DrawTradeEdit(SymbolMapRowName(row),padding,map_top+23+map_row_spacing*row,content,
-                       symbol_map_rows[symbol_map_page*SYMBOL_MAP_ROWS+row],symbol_map_hint,panel_width==0);
+         DrawTradeEdit(SymbolMapRowName(row),map_x,map_top+map_edits_top+map_row_spacing*row,map_content,
+                       symbol_map_rows[symbol_map_page*SYMBOL_MAP_ROWS+row],symbol_map_hint,create);
       panel_width=width;
       panel_height=height;
+      panel_short_chart=short_chart;
+      panel_summary=summary;
+   }
+   if(resize || panel_estimate_enabled!=estimate_auto_trade)
+   {
+      DrawEstimateButton(padding,controls+action_top,PanelPixels(145),create);
+      panel_estimate_enabled=estimate_auto_trade;
+   }
+   if(resize || rows!=panel_drawn_rows)
+   {
+      for(int i=0;i<rows;i++)
+         PanelBox("signal_rule_"+(string)i,padding,first_row+row_height*(i+1)-1,content,1,
+                  PANEL_BORDER,i>=panel_drawn_rows,false);
+      for(int i=rows;i<panel_drawn_rows;i++) ObjectDelete(0,prefix+"signal_rule_"+(string)i);
+      panel_drawn_rows=rows;
    }
 
    if(paging && (resize || !panel_has_paging))
    {
-      DrawPanelButton("signals_prev",padding,rows_end+3,PanelPixels(34),"‹","Previous signals",C'41,61,83',!panel_has_paging);
-      DrawPanelButton("signals_next",end-PanelPixels(34),rows_end+3,PanelPixels(34),"›","Next signals",C'41,61,83',!panel_has_paging);
+      DrawPanelButton("signals_prev",padding,rows_end+(short_chart ? 3 : 7),PanelPixels(34),"‹","Previous signals",PANEL_BUTTON,!panel_has_paging);
+      DrawPanelButton("signals_next",end-PanelPixels(34),rows_end+(short_chart ? 3 : 7),PanelPixels(34),"›","Next signals",PANEL_BUTTON,!panel_has_paging);
    }
    if(paging)
       PanelLabel(PANEL_PAGE,"Page "+(string)(panel_page+1)+" of "+(string)panel_page_count,
-                 padding+PanelPixels(48),rows_end+9,content-PanelPixels(96),PANEL_MUTED,9);
+                 padding+PanelPixels(48),rows_end+(short_chart ? 9 : 13),content-PanelPixels(96),PANEL_MUTED,9);
    else if(panel_has_paging)
    {
       ObjectDelete(0,prefix+"signals_prev"); ObjectDelete(0,prefix+"signals_next");
@@ -952,31 +1028,34 @@ void DrawPanel()
       else if(!PanelFeedFresh()) status="Stale";
       else status=count==0 ? "Idle" : "Ready";
    }
-   PanelLabel(PANEL_TITLE,"SignalStart",padding,9,title_width,PANEL_TEXT,13,true);
-   PanelLabel(PANEL_CONNECTION,status,status_edge,12,status_edge-padding-title_width-gap,connection_ink,9,true,true,connection);
-   PanelLabel(PANEL_SIGNAL_LABEL,"Signal",padding,33,name_width,PANEL_MUTED,9);
+   PanelLabel(PANEL_MARK,"∿",padding,title_top-4,PanelPixels(21),PANEL_ACCENT,16,true);
+   PanelLabel(PANEL_TITLE,"SignalStart",title_x,title_top,title_width,PANEL_TEXT,14,true);
+   PanelLabel(PANEL_SIGNALS_HEADING,"Signals",padding,signals_top+heading_top,content,PANEL_TEXT,12,true);
+   PanelLabel(PANEL_CONNECTION,status,status_edge,title_top+3,status_edge-title_x-title_width-gap,connection_ink,9,true,true,connection);
+   PanelLabel(PANEL_SIGNAL_LABEL,"Signal",table_left,header_center,name_width,PANEL_MUTED,9,false,false,"",true);
    const string symbol_hint="* marks the latest closed trade's symbol.";
-   PanelLabel(PANEL_SYMBOL_LABEL,narrow ? "Symbol" : "Source",symbol_edge,33,symbol_width,PANEL_MUTED,9,false,true,
-              narrow ? "Source symbol above the broker symbol. "+symbol_hint : symbol_hint);
+   PanelLabel(PANEL_SYMBOL_LABEL,narrow ? "Symbol" : "Source",symbol_edge,header_center,symbol_width,PANEL_MUTED,9,false,true,
+              narrow ? "Source symbol above the broker symbol. "+symbol_hint : symbol_hint,true);
    if(narrow) DeletePanelLabel(PANEL_BROKER_LABEL);
-   else PanelLabel(PANEL_BROKER_LABEL,"Copied Symbols",broker_edge,33,broker_width,PANEL_MUTED,9,false,true,
-                   "Destination for eligible copies of the source symbol. Starred rows show the match for a closed trade.");
-   PanelLabel(PANEL_ROW_INDEX_LABEL,compact ? "Index" : "Trade Index",index_left,33,
-              row_index_width,PANEL_MUTED,9,false,false,"First source trade number to copy for this signal.");
-   PanelLabel(PANEL_ROW_TP_LABEL,compact ? "TP" : "TP Points",tp_left,33,row_tp_width,PANEL_MUTED,9,false,false,
-              "Take profit for this signal, in broker points.");
-   PanelLabel(PANEL_PL_LABEL,narrow ? "P/L" : "Floating P/L",pl_edge,33,pl_width,PANEL_MUTED,9,false,true);
-   PanelLabel(PANEL_COUNT_LABEL,"Open",open_edge,33,open_width,PANEL_MUTED,9,false,true);
-   PanelLabel(PANEL_PREDICTION_LABEL,narrow ? "Side" : "Direction",direction_edge,33,direction_width,PANEL_MUTED,9,false,true,
-              "Possible direction from the open trades' floating P/L and the broker price.");
-   PanelLabel(PANEL_COPY_LABEL,narrow ? "Copy" : "Copying",end,33,copy_width,PANEL_MUTED,9,false,true);
+   else PanelLabel(PANEL_BROKER_LABEL,"Copied Symbols",broker_edge,header_center,broker_width,PANEL_MUTED,9,false,true,
+                   "Destination for eligible copies of the source symbol. Starred rows show the match for a closed trade.",true);
+   PanelLabel(PANEL_ROW_INDEX_LABEL,compact ? "#" : "Index",index_left,header_center,
+              row_index_width,PANEL_MUTED,9,false,false,"Trade Index. First source trade number to copy for this signal.",true);
+   PanelLabel(PANEL_ROW_TP_LABEL,"TP",tp_left,header_center,row_tp_width,PANEL_MUTED,9,false,false,
+              "TP Points. Take profit for this signal, in broker points.",true);
+   PanelLabel(PANEL_PL_LABEL,narrow ? "P/L" : "Floating P/L",pl_edge,header_center,pl_width,PANEL_MUTED,9,false,true,"",true);
+   PanelLabel(PANEL_COUNT_LABEL,"Open",open_edge,header_center,open_width,PANEL_MUTED,9,false,true,"",true);
+   PanelLabel(PANEL_PREDICTION_LABEL,narrow ? "Side" : "Direction",direction_edge,header_center,direction_width,PANEL_MUTED,9,false,true,
+              "Possible direction from the open trades' floating P/L and the broker price.",true);
+   PanelLabel(PANEL_COPY_LABEL,narrow ? "Copy" : "Copying",table_right,header_center,copy_width,PANEL_MUTED,9,false,true,"",true);
 
    if(rows==0)
       PanelLabel(PANEL_EMPTY,snapshot_available ? "Select signals in the extension." : "Waiting for the trade folder.",
-                 padding,59,content,PANEL_MUTED,10);
+                 table_left,first_row+3,table_right-table_left,PANEL_MUTED,10);
    else DeletePanelLabel(PANEL_EMPTY);
 
    string next_index_edits[PANEL_ROWS_MAX];
+   int page_open=0;
    for(int i=0;i<rows;i++)
    {
       PanelSignal row;
@@ -987,8 +1066,9 @@ void DrawPanel()
          row.pl=current.pl; row.has_pl=current.display!="-"; row.open_trades=current.open_trades;
          row.sample_at=current.sample_at; row.enabled=true; row.copying=false; row.symbols=""; row.history_symbol=false;
       }
-      const int label=PANEL_FIRST_ROW+PANEL_TRADE_COLUMNS*i,y=56+row_height*i;
-      const int row_text=y+(narrow ? 7 : 3);
+      const int label=PANEL_FIRST_ROW+PANEL_TRADE_COLUMNS*i,y=first_row+row_height*i;
+      const int row_text=y+(row_height-16)/2;
+      const int symbol_y=y+(row_height-30)/2;
       if(panel_signals_available && row.id!="")
       {
          next_index_edits[i]=row.id;
@@ -1005,6 +1085,7 @@ void DrawPanel()
          }
       }
       const bool fresh=row.enabled && Fresh(row.sample_at);
+      if(summary && row.enabled && row.open_trades>0) page_open+=row.open_trades;
       const color pl_ink=!fresh || !row.has_pl ? PANEL_MUTED : row.pl<0 ? PANEL_BAD : row.pl>0 ? PANEL_GOOD : PANEL_TEXT;
       const string tip=row.error!="" ? row.name+"\n"+row.error : row.name;
       const string pl=row.has_pl ? (row.display=="-" ? DoubleToString(row.pl,2) : row.display) : "—";
@@ -1026,15 +1107,15 @@ void DrawPanel()
          source_symbols="*"+source_symbols;
          symbol_details="Latest closed trade\n"+symbol_details;
       }
-      PanelLabel(label,row.name,padding,row_text,name_width,row.enabled ? PANEL_TEXT : PANEL_MUTED,10,true,false,tip);
-      PanelLabel(label+1,source_symbols,symbol_edge,narrow ? y : row_text,symbol_width,row.history_symbol ? PANEL_MUTED : PANEL_TEXT,9,false,true,symbol_details);
-      PanelLabel(label+2,broker_symbols,broker_edge,narrow ? y+14 : row_text,broker_width,PANEL_MUTED,9,false,true,symbol_details);
+      PanelLabel(label,row.name,table_left,row_text,name_width,row.enabled ? PANEL_TEXT : PANEL_MUTED,10,true,false,tip);
+      PanelLabel(label+1,source_symbols,symbol_edge,narrow ? symbol_y : row_text,symbol_width,row.history_symbol ? PANEL_MUTED : PANEL_TEXT,9,false,true,symbol_details);
+      PanelLabel(label+2,broker_symbols,broker_edge,narrow ? symbol_y+14 : row_text,broker_width,PANEL_MUTED,9,false,true,symbol_details);
       PanelLabel(label+3,pl,pl_edge,row_text,pl_width,pl_ink,10,true,true);
       PanelLabel(label+4,row.open_trades>=0 ? (string)row.open_trades : "—",open_edge,row_text,open_width,open_ink,10,false,true,index_details);
       color direction_ink; string direction_details;
       const string prediction=PanelDirectionText(row,narrow,direction_ink,direction_details);
       PanelLabel(label+5,prediction,direction_edge,row_text,direction_width,direction_ink,9,true,true,direction_details);
-      PanelLabel(label+6,copy,end,row_text,copy_width,copy_ink,9,true,true,copy_details);
+      PanelLabel(label+6,copy,table_right,row_text,copy_width,copy_ink,9,true,true,copy_details);
    }
    for(int i=PANEL_FIRST_ROW+rows*PANEL_TRADE_COLUMNS;i<PANEL_FIRST_ROW+PANEL_ROWS_MAX*PANEL_TRADE_COLUMNS;i++) DeletePanelLabel(i);
    for(int i=0;i<PANEL_ROWS_MAX;i++)
@@ -1048,13 +1129,54 @@ void DrawPanel()
       }
    }
    for(int i=0;i<PANEL_ROWS_MAX;i++) visible_index_edits[i]=next_index_edits[i];
-   PanelLabel(PANEL_TRADE_INDEX,"Default Trade Index",padding,controls+36,setting_label_width-gap,PANEL_MUTED,9);
-   PanelLabel(PANEL_TP_POINTS,"TakeProfit (Points)",padding,controls+63,setting_label_width-gap,PANEL_MUTED,9);
-   PanelLabel(PANEL_FIXED_LOTS,"Fixed Lots",padding,controls+90,setting_label_width-gap,PANEL_MUTED,9);
-   PanelLabel(PANEL_SYMBOL_MAP,"Symbol Map · "+(string)(symbol_map_page+1)+" of "+(string)symbol_map_page_count,
-              padding,map_top+4,content-map_nav_width-gap,PANEL_MUTED,9,false,false,symbol_map_hint);
-   PanelLabel(PANEL_SETTINGS_STATUS,panel_settings_status,end,controls+63,
-              content-setting_label_width-index_width-gap,PANEL_MUTED,9,false,true,panel_settings_details);
+   if(summary)
+   {
+      int selected_signals=0;
+      double total_pl=0;
+      bool has_total_pl=false;
+      for(int i=0;i<count;i++)
+      {
+         if(!have_legacy && !panel_signals[i].enabled) continue;
+         selected_signals++;
+         const bool has_pl=have_legacy ? current.display!="-" : panel_signals[i].has_pl;
+         if(!has_pl) continue;
+         total_pl+=have_legacy ? current.pl : panel_signals[i].pl;
+         has_total_pl=true;
+      }
+      string captions[4],values[4],hints[4];
+      captions[0]=compact ? "Total P/L" : "Floating P/L";
+      captions[1]="Open trades"; captions[2]="Selected signals"; captions[3]="Copy estimates";
+      hints[0]="Total floating P/L across all enabled signals with a reported value, in the reported source units.";
+      hints[1]="Open trades on the shown page.";
+      values[0]=has_total_pl ? DoubleToString(total_pl,2) : "—";
+      values[1]=(string)page_open; values[2]=(string)selected_signals; values[3]=estimate_auto_trade ? "On" : "Off";
+      color inks[4];
+      inks[0]=total_pl<0 ? PANEL_BAD : total_pl>0 ? PANEL_GOOD : PANEL_TEXT;
+      inks[1]=PANEL_TEXT; inks[2]=PANEL_TEXT; inks[3]=estimate_auto_trade ? PANEL_GOOD : PANEL_MUTED;
+      for(int i=0;i<4;i++)
+      {
+         const int tile_inset=PanelPixels(compact ? 7 : 12);
+         const int x=section_left+i*(tile_width+tile_gap)+tile_inset;
+         PanelLabel(PANEL_SUMMARY_PL_LABEL+i,captions[i],x,tile_top+(short_chart ? 5 : 9),tile_width-2*tile_inset,PANEL_MUTED,9,false,false,hints[i]);
+         PanelLabel(PANEL_SUMMARY_PL+i,values[i],x,tile_top+(short_chart ? 21 : 29),tile_width-2*tile_inset,inks[i],14,true,false,hints[i]);
+      }
+   }
+   else
+   {
+      for(int i=PANEL_SUMMARY_PL_LABEL;i<=PANEL_SUMMARY_ESTIMATES;i++) DeletePanelLabel(i);
+   }
+   PanelLabel(PANEL_TRADE_HEADING,"Trade settings",padding,controls+heading_top,trade_width-2*inset,PANEL_TEXT,11,true);
+   PanelLabel(PANEL_TRADE_INDEX,"Default trade index",padding,controls+setting_top+4,setting_label_width-gap,PANEL_MUTED,9);
+   PanelLabel(PANEL_TP_POINTS,"Take profit (points)",padding,controls+setting_top+setting_step+4,setting_label_width-gap,PANEL_MUTED,9);
+   PanelLabel(PANEL_FIXED_LOTS,"Fixed lots",padding,controls+setting_top+2*setting_step+4,setting_label_width-gap,PANEL_MUTED,9);
+   PanelLabel(PANEL_SYMBOL_MAP,"Symbol mapping",map_x,map_top+heading_top,map_content,PANEL_TEXT,11,true,false,symbol_map_hint);
+   PanelLabel(PANEL_MAP_HEADER,"Source symbol = broker symbol",map_x+inset,map_top+(short_chart ? 28 : 36),map_content-2*inset,PANEL_MUTED,9,false,false,symbol_map_hint);
+   PanelLabel(PANEL_MAP_PAGE,"Page "+(string)(symbol_map_page+1)+" of "+(string)symbol_map_page_count,
+              map_page_x,map_nav_y+3,map_page_width,PANEL_MUTED,9);
+   if(panel_settings_until>(long)GetTickCount64())
+      PanelLabel(PANEL_SETTINGS_STATUS,panel_settings_status,trade_right,controls+action_top+28,
+                 trade_width-2*inset,PANEL_MUTED,9,false,true,panel_settings_details);
+   else DeletePanelLabel(PANEL_SETTINGS_STATUS);
 
    color order_ink;
    const string order_state=PanelOrderStatus(order_ink);
@@ -1073,22 +1195,19 @@ void DrawPanel()
       update_details=TradingBlockReason();
    }
    else if(phone_issue) update="Phone alert issue";
-   PanelLabel(PANEL_ORDER_LABEL,"Last order",padding,footer+2,content/3,PANEL_MUTED,9);
-   PanelLabel(PANEL_ORDER,order_state,end,footer,2*content/3-gap,order_ink,10,true,true,last_order_details);
    const int panel_interval=source_poll_seconds>0 ? source_poll_seconds : active_check_seconds;
+   const int footer_cell=(content+gap)/(narrow ? 2 : estimate_auto_trade ? 4 : 3);
+   PanelLabel(PANEL_ORDER,"Last order · "+order_state,padding,footer+(narrow ? 9 : 12),
+              footer_cell-gap,order_ink,9,true,false,last_order_details);
    PanelLabel(PANEL_INTERVAL,(narrow ? "Every " : "Checks every ")+(string)(panel_interval/60)+" min",
-              padding,footer+22,content/2,PANEL_MUTED,9);
-   PanelLabel(PANEL_UPDATE,update,end,footer+22,content/2-gap,phone_issue || setup_issue!="" ? PANEL_WARN : PANEL_MUTED,9,false,true,update_details);
+              padding+footer_cell,footer+(narrow ? 9 : 12),footer_cell-gap,PANEL_MUTED,9);
+   PanelLabel(PANEL_UPDATE,update,padding+(narrow ? 0 : 2*footer_cell),footer+(narrow ? 28 : 12),
+              footer_cell-gap,phone_issue || setup_issue!="" ? PANEL_WARN : PANEL_MUTED,9,false,false,update_details);
    if(estimate_auto_trade)
-   {
-      PanelLabel(PANEL_ESTIMATE_LABEL,narrow ? "Direction" : "Estimated direction",padding,footer+43,content/2,PANEL_MUTED,9);
-      PanelLabel(PANEL_ESTIMATE,estimate_status,end,footer+42,content/2-gap,PANEL_TEXT,10,true,true,estimate_details);
-   }
-   else
-   {
-      DeletePanelLabel(PANEL_ESTIMATE_LABEL);
-      DeletePanelLabel(PANEL_ESTIMATE);
-   }
+      PanelLabel(PANEL_ESTIMATE,"Direction · "+estimate_status,
+                 padding+(narrow ? 0 : 3*footer_cell),footer+(narrow ? 47 : 12),
+                 narrow ? content : footer_cell-gap,PANEL_TEXT,9,true,false,estimate_details);
+   else DeletePanelLabel(PANEL_ESTIMATE);
    if(panel_changed) { ChartRedraw(); panel_changed=false; }
 }
 
@@ -1108,7 +1227,7 @@ void RefreshBridgeSetup()
          ReceiptText(AccountInfoString(ACCOUNT_SERVER))+"\t"+(string)seconds+"\r\n";
       const string mixed_name="receiver-mixed-estimates.tsv";
       const string mixed_settings="SSME1\t"+(string)AccountInfoInteger(ACCOUNT_LOGIN)+"\t"+
-         ReceiptText(AccountInfoString(ACCOUNT_SERVER))+"\t"+(InferMultiplePositionsDirection ? "1" : "0")+"\r\n";
+         ReceiptText(AccountInfoString(ACCOUNT_SERVER))+"\t"+(mixed_direction_enabled ? "1" : "0")+"\r\n";
       estimate_settings_published=WriteBridgeFile(name,settings,FileIsExist("SignalStartBridge\\"+name)) &&
          WriteBridgeFile(mixed_name,mixed_settings,FileIsExist("SignalStartBridge\\"+mixed_name));
    }
@@ -1137,7 +1256,8 @@ void RefreshBridgeSetup()
 
 bool SetBridgeTimer()
 {
-   const long next=(next_schedule_check>0 && next_schedule_check<next_receiver_check) ? next_schedule_check : next_receiver_check;
+   long next=(next_schedule_check>0 && next_schedule_check<next_receiver_check) ? next_schedule_check : next_receiver_check;
+   if(panel_settings_until>0 && panel_settings_until<next) next=panel_settings_until;
    const int seconds=BridgeTimerDelaySeconds((long)GetTickCount64(),next,next_estimate_check);
    if(timer_ready && seconds==bridge_timer_seconds) return true;
    ResetLastError();
@@ -1198,7 +1318,7 @@ int OnInit()
    next_schedule_check=now+(long)SCHEDULE_CHECK_SECONDS*1000;
    next_estimate_check=0;
    timer_ready=SetBridgeTimer();
-   Print("SignalStart Bridge v1.04 started. Check Experts for bridge and trading diagnostics.");
+   Print("SignalStart Bridge v1.05 started. Check Experts for bridge and trading diagnostics.");
    const string block=TradingBlockReason();
    if(block!="") LogBridgeIssue("Trade setup",block);
    ObjectsDeleteAll(0,prefix);
@@ -1342,6 +1462,12 @@ void OnTimer()
       ScheduleEstimateCheck((long)GetTickCount64());
    }
    if(schedule_tick) CapturePanelDirectionQuotes();
+   if(panel_settings_until>0 && (long)GetTickCount64()>=panel_settings_until)
+   {
+      panel_settings_until=0;
+      DeletePanelLabel(PANEL_SETTINGS_STATUS);
+      if(panel_changed) { ChartRedraw(); panel_changed=false; }
+   }
    timer_ready=SetBridgeTimer();
 }
 
@@ -1351,6 +1477,14 @@ void OnTick()
    const string previous=phone_status;
    ProcessPush();
    if(previous!=phone_status) DrawPanel();
+}
+
+void SetPanelSettingsNotice(const string status,const string details)
+{
+   panel_settings_status=status;
+   panel_settings_details=details;
+   panel_settings_until=status=="" ? 0 : (long)GetTickCount64()+2000;
+   timer_ready=SetBridgeTimer();
 }
 
 void ApplyPanelTradeSettings()
@@ -1366,23 +1500,23 @@ void ApplyPanelTradeSettings()
    StringTrimRight(points_text);
    int index=0,points=0;
    double lots=0;
-   string sources[],targets[];
+   string details,sources[],targets[];
    if(!receiver_ready || !trade_settings_ready)
-      panel_settings_details="Restore access to the receiver and saved settings, then click Refresh.";
+      details="Restore access to the receiver and saved settings, then click Refresh.";
    else if(!ReadPanelWholeNumber(index_text,index))
-      panel_settings_details="Enter a whole-number Default Trade Index from 0 to 2147483647.";
+      details="Enter a whole-number Default Trade Index from 0 to 2147483647.";
    else if(!ReadPanelWholeNumber(points_text,points))
-      panel_settings_details="Enter whole-number points from 0 to 2147483647.";
+      details="Enter whole-number points from 0 to 2147483647.";
    else if(!ReadPanelLots(lots_text,lots))
-      panel_settings_details="Enter zero or a positive lot size with up to eight decimal places.";
+      details="Enter zero or a positive lot size with up to eight decimal places.";
    else if(!map_read)
-      panel_settings_details=symbol_map_row_error;
+      details=symbol_map_row_error;
    else if(StringLen(map)>MAX_SYMBOL_MAP_LENGTH)
-      panel_settings_details="Symbol Map accepts up to "+(string)MAX_SYMBOL_MAP_LENGTH+" characters in total.";
+      details="Symbol Map accepts up to "+(string)MAX_SYMBOL_MAP_LENGTH+" characters in total.";
    else if(!ParseSymbolMap(map,sources,targets) || StringFind(map,"\n")>=0 || StringFind(map,"\r")>=0 || StringFind(map,"\t")>=0)
-      panel_settings_details="Enter up to "+(string)MAX_SYMBOL_MAPPINGS+" unique source=broker pairs separated by semicolons.";
+      details="Enter up to "+(string)MAX_SYMBOL_MAPPINGS+" unique source=broker pairs separated by semicolons.";
    else if(!SaveTradeSettings(index,map,points,lots))
-      panel_settings_details="Could not save the trade settings. Check the MT5 trade folder.";
+      details="Could not save the trade settings. Check the MT5 trade folder.";
    else
    {
       if(map!=symbol_map)
@@ -1402,12 +1536,11 @@ void ApplyPanelTradeSettings()
       ObjectSetString(0,prefix+"tp_points",OBJPROP_TEXT,(string)take_profit_points);
       ObjectSetString(0,prefix+"fixed_lots",OBJPROP_TEXT,PanelLotsText(fixed_lots));
       if(estimate_auto_trade) SyncEstimateArming(EstimateTradingBlock());
-      panel_settings_status="Saved";
-      panel_settings_details="Trade settings saved.";
+      SetPanelSettingsNotice("Saved","Trade settings saved.");
       return;
    }
-   panel_settings_status="Check inputs";
-   LogBridgeIssue("Panel settings",panel_settings_details);
+   SetPanelSettingsNotice("Check inputs",details);
+   LogBridgeIssue("Panel settings",details);
 }
 
 void ApplySignalSettingEdit(const string field,const string signal_id,const string filename,const string format,
@@ -1417,23 +1550,23 @@ void ApplySignalSettingEdit(const string field,const string signal_id,const stri
    StringTrimLeft(text);
    StringTrimRight(text);
    int value=-1;
+   string details;
    if(!receiver_ready || !trade_settings_ready)
-      panel_settings_details="Restore access to the receiver and saved settings, then click Refresh.";
+      details="Restore access to the receiver and saved settings, then click Refresh.";
    else if(text!="" && !ReadPanelWholeNumber(text,value))
-      panel_settings_details="Leave the row blank or enter a whole number from 0 to 2147483647.";
+      details="Leave the row blank or enter a whole number from 0 to 2147483647.";
    else if(!SaveSignalSetting(filename,format,settings,signal_id,value))
-      panel_settings_details="Could not save this signal’s "+label+". Check the MT5 trade folder.";
+      details="Could not save this signal’s "+label+". Check the MT5 trade folder.";
    else
    {
-      panel_settings_status=label+" saved";
-      panel_settings_details=value<0 ? "This signal uses "+default_label+"." :
-         "Saved "+label+" "+(string)value+" for this signal.";
+      SetPanelSettingsNotice(label+" saved",value<0 ? "This signal uses "+default_label+"." :
+                             "Saved "+label+" "+(string)value+" for this signal.");
       ObjectSetString(0,field,OBJPROP_TEXT,SignalSettingEditText(settings,signal_id));
       return;
    }
-   panel_settings_status="Check "+label;
+   SetPanelSettingsNotice("Check "+label,details);
    ObjectSetString(0,field,OBJPROP_TEXT,SignalSettingEditText(settings,signal_id));
-   LogBridgeIssue(label+" | signal "+signal_id,panel_settings_details);
+   LogBridgeIssue(label+" | signal "+signal_id,details);
 }
 
 void OnChartEvent(const int id,const long &lparam,const double &dparam,const string &sparam)
@@ -1468,15 +1601,9 @@ void OnChartEvent(const int id,const long &lparam,const double &dparam,const str
       ObjectSetInteger(0,sparam,OBJPROP_STATE,false);
       const int change=sparam==prefix+"symbol_map_prev" ? -1 : 1;
       if(!ChangeSymbolMapPage(symbol_map_page+change))
-      {
-         panel_settings_status="Check map";
-         panel_settings_details=symbol_map_row_error;
-      }
-      else if(panel_settings_details==symbol_map_row_error)
-      {
-         panel_settings_status="";
-         panel_settings_details="";
-      }
+         SetPanelSettingsNotice("Check map",symbol_map_row_error);
+      else if(panel_settings_until>0 && panel_settings_details==symbol_map_row_error)
+         SetPanelSettingsNotice("","");
       panel_changed=true;
       DrawPanel();
       return;

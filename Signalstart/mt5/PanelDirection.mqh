@@ -434,7 +434,7 @@ string PanelDirectionText(const PanelSignal &row,const bool narrow,color &ink,st
    if(row.open_trades<=0) { details="No open trade to estimate."; return "—"; }
    if(StringFind(row.symbols,"|")>=0)
    {
-      if(!InferMultiplePositionsDirection)
+      if(!mixed_direction_enabled)
       { details="Direction needs a shared symbol for the price comparison."; return "—"; }
       details="Mixed-symbol direction needs a new identifiable opening and a recent P/L baseline.";
       const int mixed_index=EstimateIndex(row.id);
@@ -448,7 +448,7 @@ string PanelDirectionText(const PanelSignal &row,const bool narrow,color &ink,st
       }
       details=EstimateText(side)+" for the new "+estimates[mixed_index].source_symbol+" trade.";
       ink=side>0 ? PANEL_GOOD : PANEL_BAD;
-      return narrow ? (side>0 ? "Buy?" : "Sell?") : EstimateText(side);
+      return side>0 ? "Buying" : "Selling";
    }
    if(!row.enabled || !snapshot_available || !PanelFeedFresh()) { details="Waiting for a fresh signal update."; return "—"; }
    const int index=panel_directions_available ? FindPanelDirection(row.id) : -1;
@@ -458,7 +458,7 @@ string PanelDirectionText(const PanelSignal &row,const bool narrow,color &ink,st
       const string direction=estimate.side>0 ? "Buy" : "Sell";
       details="Possible "+direction+" confirmed at "+DirectionTime(estimate.at)+".";
       ink=estimate.side>0 ? PANEL_GOOD : PANEL_BAD;
-      return narrow ? direction+"?" : "Possible "+direction;
+      return estimate.side>0 ? "Buying" : "Selling";
    }
    if(index<0 || panel_directions[index].symbol!=row.symbols || panel_directions[index].open_trades!=row.open_trades ||
       panel_directions[index].at<row.sample_at ||
@@ -473,5 +473,5 @@ string PanelDirectionText(const PanelSignal &row,const bool narrow,color &ink,st
    details="Possible "+direction+(sample.restored ? " restored after the EA restarted."
       : " from two agreeing comparisons of floating P/L and "+sample.broker+" price.");
    ink=sample.side>0 ? PANEL_GOOD : PANEL_BAD;
-   return narrow ? direction+"?" : "Possible "+direction;
+   return sample.side>0 ? "Buying" : "Selling";
 }

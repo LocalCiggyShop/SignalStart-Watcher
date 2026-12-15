@@ -85,6 +85,11 @@ int main() {
     assert(!SourceStopsValid(1,100,100.5,101,0,0));
     assert(!SourceStopsValid(-1,100,100.5,0,102,0));
 
+    assert(DirectionQuoteMidpoint(3000,1,1.5)==1.25);
+    assert(DirectionQuoteMidpoint(8000,1,1.5)==1.25);
+    assert(DirectionQuoteMidpoint(8001,1,1.5)==0);
+    assert(DirectionQuoteMidpoint(-1,1,1.5)==0);
+    assert(DirectionQuoteMidpoint(4000,1.5,1)==0);
     assert(DirectionFromMoves(-5,-2,1.25,1.26)==1);
     assert(DirectionFromMoves(-5,-2,1.26,1.25)==-1);
     assert(DirectionFromMoves(-2,-5,1.26,1.25)==1);

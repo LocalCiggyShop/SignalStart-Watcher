@@ -23,6 +23,7 @@ const MT5_RECEIPT_LIMIT = 100;
 const MT5_HISTORY_LIMIT = 500;
 const MT5_RECEIPT_AGE = 7 * 86_400_000;
 const SIGNAL_FETCH_TIMEOUT = 12_000;
+const SIGNAL_FETCH_RETRY_DELAY_MS = 250;
 const MT5_PERMISSION_NOTIFICATION = "signalstart-mt5-folder-permission";
 const MT5_RECEIPT_ALARM = "signalstart-mt5-receipts";
 const OFFSCREEN_URL = new URL("./offscreen.html", import.meta.url);
@@ -368,7 +369,8 @@ function observeMt5Trades(payload, documentId, tabId) {
       void mt5Bridge.publish().catch(console.warn);
     }
     const mixed = mixedDirectionSources.get(id);
-    if (mixed && rows && sourceAt > mixed.samples.at(-1).at && !matchesMixedOpening(mixed, rows)) {
+    const matchingMixed = mixed && rows && matchesMixedOpening(mixed, rows);
+    if (mixed && rows && sourceAt > mixed.samples.at(-1).at && !matchingMixed) {
       mixedDirectionSources.delete(id);
       void mt5Bridge.publish().catch(console.warn);
     }
@@ -390,7 +392,8 @@ function observeMt5Trades(payload, documentId, tabId) {
     const existingIds = new Set(existing.filter(order => sameRecipient(order, { account, server })).map(order => order.id));
     const added = new Map();
     for (const row of byOpening) {
-      const pendingEstimate = polledTrade?.entries.find(entry => entry.group === row.group);
+      const pendingEstimate = polledTrade?.entries.find(entry => entry.group === row.group) ??
+        (matchingMixed && mixed.entry.group === row.group ? mixed.entry : null);
       if (pendingEstimate) {
         knownNumbers.set(row.key, pendingEstimate.tradeIndex);
         continue;
@@ -1436,9 +1439,23 @@ async function savePolledSignal(signal, stats, startedAt, { monitorTrade, histor
 
 async function pollSignal(signal, monitorTrade, mixedEnabled) {
   const startedAt = observationTime();
+  const options = { includeCopyRows: monitorTrade };
+  let sampleAt = startedAt;
   try {
-    const stats = await fetchWatchedStats(signal.url, { includeCopyRows: monitorTrade });
-    await savePolledSignal(signal, stats, startedAt, { monitorTrade, mixedEnabled });
+    let stats;
+    try {
+      stats = await fetchWatchedStats(signal.url, options);
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+      const delay = SIGNAL_FETCH_RETRY_DELAY_MS + Math.floor(Math.random() * SIGNAL_FETCH_RETRY_DELAY_MS);
+      await new Promise(resolve => setTimeout(resolve, delay));
+      const { signals, monitoringPaused } = await getState();
+      const current = signals[signal.id];
+      if (monitoringPaused || current?.url !== signal.url || current.enabled === false) return;
+      sampleAt = observationTime();
+      stats = await fetchWatchedStats(signal.url, options);
+    }
+    await savePolledSignal(signal, stats, sampleAt, { monitorTrade, mixedEnabled });
   } catch (error) {
     if (error.name === "AbortError") return;
     await updateSignals((currentSignals, settings, afterSave, paused) => {

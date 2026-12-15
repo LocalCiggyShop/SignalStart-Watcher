@@ -17,7 +17,7 @@ export const DEFAULT_SETTINGS = {
   notificationsEnabled: true
 };
 
-export const POLL_MINUTES_OPTIONS = [5, 15, 30, 60];
+export const POLL_MINUTES_OPTIONS = [2, 5, 15, 30, 60];
 
 export function pollMinutesFromSettings(settings) {
   const minutes = Number(settings?.pollMinutes);

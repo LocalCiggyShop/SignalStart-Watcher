@@ -120,19 +120,29 @@ double DirectionMidpoint(const string broker,const long source_at)
       return 0;
    }
    const long end=source_at+offset*1000;
-   if(end<=3000) return 0;
+   if(end<=DirectionQuoteMaxAgeMs) return 0;
    MqlTick ticks[];
    ResetLastError();
-   const int count=CopyTicksRange(broker,ticks,COPY_TICKS_INFO,(ulong)(end-3000),(ulong)end);
-   const int error=GetLastError();
+   const long preferred_from=end-DirectionQuotePreferredAgeMs;
+   int count=CopyTicksRange(broker,ticks,COPY_TICKS_INFO,(ulong)preferred_from,(ulong)end);
+   int error=GetLastError();
+   if(count==0 && error==0)
+   {
+      count=CopyTicksRange(broker,ticks,COPY_TICKS_INFO,(ulong)(end-DirectionQuoteMaxAgeMs),(ulong)(preferred_from-1));
+      error=GetLastError();
+   }
    if(count<=0 || error!=0)
    {
       LogBridgeIssue(broker,"No usable broker ticks around the source update.",error);
       return 0;
    }
    const MqlTick tick=ticks[count-1];
-   return tick.time_msc>=end-3000 && tick.time_msc<=end && tick.bid>0 && tick.ask>=tick.bid
-      ? (tick.bid+tick.ask)/2 : 0;
+   const long age=end-tick.time_msc;
+   const double midpoint=DirectionQuoteMidpoint(age,tick.bid,tick.ask);
+   if(midpoint>0 && age>DirectionQuotePreferredAgeMs)
+      LogBridgeMessage("direction quote | "+broker+" | Used an earlier bid/ask tick",
+                       " | Quote age "+(string)age+" ms");
+   return midpoint;
 }
 
 bool ParseEstimateOpeningBatch(const string value,const int count,const string first,
@@ -505,7 +515,7 @@ void CheckEstimatedDirection(const bool bridge_available,const bool check_idle)
       estimates[index].name=panel_signals[i].name;
       retained[index]=true;
       const long due=estimates[index].next_check;
-      const bool mixed=InferMultiplePositionsDirection && StringFind(panel_signals[i].symbols,"|")>=0;
+      const bool mixed=mixed_direction_enabled && StringFind(panel_signals[i].symbols,"|")>=0;
       const bool mode_changed=mixed!=estimates[index].mixed_mode;
       if(mode_changed)
       {
