@@ -42,9 +42,9 @@ SourceFloatingPLStatus CheckSourceFloatingPL(const bool fresh,const double pl)
    return pl>0 ? SOURCE_PL_IN_PROFIT : SOURCE_PL_ALLOWS_COPY;
 }
 
-bool TradeIndexAllows(const long source_index,const int threshold)
+bool OpenTradeThresholdAllows(const int open_trades,const int threshold)
 {
-   return threshold==0 || source_index>=threshold;
+   return threshold==0 || open_trades>=threshold;
 }
 
 bool EstimatedPositionConflicts(const bool registered_copy,const bool same_signal,const bool same_side)

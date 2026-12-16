@@ -275,11 +275,11 @@ void PrepareEstimatedEntry(CopyOrder &order,const SignalEstimate &state,const lo
    else LogBridgeIssue(state.name,"Could not generate the source close link for the estimate.",GetLastError());
 }
 
-void BuildEstimatedOrders(SignalEstimate &state,const long now,const int side,const int threshold)
+void BuildEstimatedOrders(SignalEstimate &state,const long now,const int side)
 {
    const long opened=state.cycle.OpenedAt();
    const long confirmed=state.cycle.OrderConfirmedAt();
-   if((side!=1 && side!=-1) || side!=state.cycle.OrderSide() || (threshold>0 && state.trade_index==0) ||
+   if((side!=1 && side!=-1) || side!=state.cycle.OrderSide() ||
       !EstimateOrderFresh(estimate_enabled_at,opened,confirmed,state.cycle.LastSourceAt(),now)) return;
    if(ArraySize(state.entries)==0 || state.entries[0].order.at!=opened)
    {
@@ -442,22 +442,16 @@ void CheckSignalEstimate(SignalEstimate &state,const PanelSignal &row,const stri
       return;
    }
    const int side=state.cycle.Direction();
-   const int threshold=SignalTradeIndex(state.id);
    const int retained_side=RetainedPanelSide(row);
-   if(retained_side==0 || retained_side==side) BuildEstimatedOrders(state,now,side,threshold);
+   if(retained_side==0 || retained_side==side) BuildEstimatedOrders(state,now,side);
    if(side!=0)
    {
-      const bool index_missing=threshold>0 && state.trade_index==0;
-      if(index_missing)
-         LogBridgeIssue(state.name+" (signal "+state.id+")","Estimated order is waiting for its observed trade index.");
       bool processed=ArraySize(state.entries)>0 && state.entries[0].order.at==state.cycle.OpenedAt();
       for(int i=0;processed && i<ArraySize(state.entries);i++)
          processed=state.entries[i].processed;
       if(processed) return;
       state.status=EstimateText(side);
-      if(index_missing)
-         state.details="Waiting for the observed source trade index before submitting.";
-      else if(state.cycle.UsedPanelDirection())
+      if(state.cycle.UsedPanelDirection())
          state.details="Used the existing panel direction when the new trade was detected.";
       else
          state.details="Two consecutive P/L and price comparisons agreed at "+DirectionTime(state.cycle.ConfirmedAt())+".";

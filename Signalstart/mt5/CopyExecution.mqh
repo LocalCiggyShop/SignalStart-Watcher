@@ -425,7 +425,14 @@ bool RecordEstimatedCloseGroup(const string directory,const CopyOrder &order)
    return saved && error==0;
 }
 
-bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool allow_submit,const int threshold,
+string OpenTradeThresholdBlock(const int open_trades,const int threshold)
+{
+   if(OpenTradeThresholdAllows(open_trades,threshold)) return "";
+   if(open_trades<0) return "The source signal's current open trade count is unavailable.";
+   return "Open trades: "+(string)open_trades+". Trade Index requires at least "+(string)threshold+".";
+}
+
+bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool allow_submit,const int open_trades,const int threshold,
                       const string account,const string server,const string directory,const int tp_points)
 {
    const string legacy="SignalStartBridge\\receipts\\"+order.id+".tsv";
@@ -500,10 +507,8 @@ bool ProcessCopyOrder(const CopyOrder &order,CopyReceipt &receipt,const bool all
    receipt.reason=pl_block;
    if(receipt.reason=="")
    {
-      if(!TradeIndexAllows(order.trade_index,threshold))
-         receipt.reason=order.trade_index>0 ? order.symbol+" trade "+(string)order.trade_index+" is below Trade Index "+(string)threshold+"."
-                                            : "Source symbol trade index is unavailable.";
-      else
+      receipt.reason=OpenTradeThresholdBlock(open_trades,threshold);
+      if(receipt.reason=="")
       {
          symbol=order.estimated ? order.symbol : BrokerSymbolName(order.symbol);
          const string mapped=order.estimated ? "" : MappedSymbol(order.symbol);

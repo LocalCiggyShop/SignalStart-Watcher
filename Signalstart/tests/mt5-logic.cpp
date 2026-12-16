@@ -165,12 +165,21 @@ int main() {
     assert(BridgeTimerDelaySeconds(162000,175000,0)==13); // Estimate checks disabled.
     assert(BridgeTimerDelaySeconds(174999,175000,0)==1);
     const int default_index=3;
-    assert(!TradeIndexAllows(2,EffectiveTradeIndex(default_index,-1)));
-    assert(TradeIndexAllows(3,EffectiveTradeIndex(default_index,-1)));
-    assert(TradeIndexAllows(0,EffectiveTradeIndex(default_index,0)));
-    assert(!TradeIndexAllows(0,EffectiveTradeIndex(0,2)));
-    assert(TradeIndexAllows(2,EffectiveTradeIndex(0,2)));
-    assert(!TradeIndexAllows(3,EffectiveTradeIndex(default_index,4)));
+    assert(!OpenTradeThresholdAllows(2,EffectiveTradeIndex(default_index,-1)));
+    assert(OpenTradeThresholdAllows(3,EffectiveTradeIndex(default_index,-1)));
+    assert(OpenTradeThresholdAllows(0,EffectiveTradeIndex(default_index,0)));
+    assert(!OpenTradeThresholdAllows(0,EffectiveTradeIndex(0,2)));
+    assert(OpenTradeThresholdAllows(2,EffectiveTradeIndex(0,2)));
+    assert(!OpenTradeThresholdAllows(3,EffectiveTradeIndex(default_index,4)));
+    assert(!OpenTradeThresholdAllows(-1,2)); // Unavailable or stale open count.
+    assert(OpenTradeThresholdAllows(-1,0));  // Filter explicitly off.
+    for(const int threshold : {1,2,3,10,100,2147483647})
+    {
+        assert(!OpenTradeThresholdAllows(threshold-1,threshold));
+        assert(OpenTradeThresholdAllows(threshold,threshold));
+    }
+    assert(OpenTradeThresholdAllows(3,2));
+    assert(OpenTradeThresholdAllows(101,100));
     assert(!EstimatedPositionConflicts(true,false,true));  // Another registered signal, same side.
     assert(!EstimatedPositionConflicts(true,false,false)); // Another registered signal, opposite side.
     assert(!EstimatedPositionConflicts(true,true,true));

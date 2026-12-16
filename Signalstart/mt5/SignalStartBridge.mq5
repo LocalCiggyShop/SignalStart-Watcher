@@ -1,5 +1,5 @@
 #property strict
-#property version "1.05"
+#property version "1.06"
 #property description "Local SignalStart panel, mirrored alerts and individual trade copying."
 #include <Trade/Trade.mqh>
 #include "AutoTradeRules.mqh"
@@ -492,14 +492,14 @@ void ProcessTradeQueue(const bool estimate_only=false)
       const int entry=i<queued_count ? -1 : estimate_indices[i-queued_count].entry;
       const CopyOrder order=index<0 ? queued_orders[i] : estimates[index].entries[entry].order;
       const int threshold=SignalTradeIndex(order.signal_id);
-      const string blocked=threshold>0 && !panel_trade_indices_available ? "The trade index feed is unavailable."
+      const int open_trades=threshold>0 && order.active_until>now ? SourceOpenTradeCount(order.signal_id) : -1;
+      const string blocked=threshold>0 && open_trades<0 ? OpenTradeThresholdBlock(open_trades,threshold)
          : order.estimated && trading_block=="" ? EstimateTradingBlock() : trading_block;
       const bool permitted=blocked=="";
       if(!permitted && order.active_until>NowMs()) LogBridgeIssue(CopyOrderContext(order),"Submission blocked: "+blocked);
-      if(!ProcessCopyOrder(order,receipt,permitted,threshold,account,server,directory,SignalTakeProfitPoints(order.signal_id))) continue;
+      if(!ProcessCopyOrder(order,receipt,permitted,open_trades,threshold,account,server,directory,SignalTakeProfitPoints(order.signal_id))) continue;
       if(index>=0) estimates[index].entries[entry].processed=true;
       string details=receipt.reason;
-      if(order.trade_index>0) details+="\n"+order.symbol+" trade "+(string)order.trade_index;
       if(receipt.ticket>0) details+="\nTicket "+(string)receipt.ticket;
       if(receipt.filled>0) details+="\n"+DoubleToString(receipt.filled,8)+" lots filled";
       if(receipt.remaining>0 && receipt.filled>0) details+="\n"+DoubleToString(receipt.remaining,8)+" lots unfilled";
@@ -733,6 +733,19 @@ bool PanelFeedFresh()
                             : Fresh(PanelPublishedAt());
 }
 
+int AvailableOpenTradeCount(const PanelSignal &row)
+{
+   return row.enabled && row.error=="" && Fresh(row.sample_at) ? row.open_trades : -1;
+}
+
+int SourceOpenTradeCount(const string signal_id)
+{
+   if(!panel_signals_available || !PanelFeedFresh()) return -1;
+   for(int i=0;i<ArraySize(panel_signals);i++)
+      if(panel_signals[i].id==signal_id) return AvailableOpenTradeCount(panel_signals[i]);
+   return -1;
+}
+
 string SourceFloatingPLBlock(const CopyOrder &order)
 {
    long sample_at=order.source_pl_at;
@@ -765,8 +778,9 @@ string PanelCopyStatus(const PanelSignal &row,color &ink,string &details)
    if(!row.enabled) { details="This signal is paused."; return "Paused"; }
    if(!snapshot_available || !PanelFeedFresh())
    { details="Waiting for the extension’s next update."; return "Off"; }
-   if(SignalTradeIndex(row.id)>0 && !panel_trade_indices_available)
-   { details="Waiting for per-symbol trade indices from the extension."; return "Off"; }
+   const int open_trades=AvailableOpenTradeCount(row);
+   details=OpenTradeThresholdBlock(open_trades,SignalTradeIndex(row.id));
+   if(details!="") return open_trades<0 ? "Waiting" : "Below index";
    if(estimate_auto_trade)
    {
       details=EstimateTradingBlock();
@@ -811,17 +825,15 @@ string PanelOrderStatus(color &ink)
 color PanelOpenColor(const PanelSignal &row,string &details)
 {
    const int threshold=SignalTradeIndex(row.id);
-   if(threshold==0 || !row.enabled || !panel_trade_indices_available) return PANEL_TEXT;
-   for(int i=0;i<ArraySize(panel_trade_indices);i++)
+   if(threshold==0 || !row.enabled) return PANEL_TEXT;
+   const int open_trades=panel_signals_available && PanelFeedFresh() ? AvailableOpenTradeCount(row) : -1;
+   details=OpenTradeThresholdBlock(open_trades,threshold);
+   if(OpenTradeThresholdAllows(open_trades,threshold))
    {
-      if(panel_trade_indices[i].signal_id!=row.id) continue;
-      const long index=panel_trade_indices[i].index;
-      details=panel_trade_indices[i].symbol+" trade index "+(string)index+" of "+(string)threshold;
-      if(TradeIndexAllows(index,threshold)) return PANEL_GOOD;
-      if(index>0 && index==threshold-1) return PANEL_INDEX_NEAR;
-      break;
+      details="Open trades: "+(string)open_trades+". Trade Index: "+(string)threshold+".";
+      return PANEL_GOOD;
    }
-   return PANEL_TEXT;
+   return open_trades>=0 && open_trades==threshold-1 ? PANEL_INDEX_NEAR : PANEL_TEXT;
 }
 
 string HistoryBrokerSymbol(const string source)
@@ -965,7 +977,7 @@ void DrawPanel()
       DrawPanelButton("refresh",end-refresh_width,title_top-3,refresh_width,"Refresh",
                       "Read the latest data from the shared folder. Orders follow the receiver interval.",PANEL_BUTTON,create);
       DrawTradeEdit("trade_index",padding+setting_label_width,controls+setting_top,index_width,(string)trade_index,
-                    "Default for signals with an empty Trade Index box. Zero allows every eligible trade.",create);
+                    "Default minimum open trades for signals with an empty Index box. Zero disables this filter.",create);
       DrawTradeEdit("tp_points",padding+setting_label_width,controls+setting_top+setting_step,index_width,(string)take_profit_points,
                     "Default for signals with an empty TP Points box. Zero leaves TP unset.",create);
       DrawTradeEdit("fixed_lots",padding+setting_label_width,controls+setting_top+2*setting_step,index_width,PanelLotsText(fixed_lots),
@@ -1040,7 +1052,7 @@ void DrawPanel()
    else PanelLabel(PANEL_BROKER_LABEL,"Copied Symbols",broker_edge,header_center,broker_width,PANEL_MUTED,9,false,true,
                    "Destination for eligible copies of the source symbol. Starred rows show the match for a closed trade.",true);
    PanelLabel(PANEL_ROW_INDEX_LABEL,compact ? "#" : "Index",index_left,header_center,
-              row_index_width,PANEL_MUTED,9,false,false,"Trade Index. First source trade number to copy for this signal.",true);
+              row_index_width,PANEL_MUTED,9,false,false,"Trade Index. Minimum number of open trades required on this signal to copy a new trade.",true);
    PanelLabel(PANEL_ROW_TP_LABEL,"TP",tp_left,header_center,row_tp_width,PANEL_MUTED,9,false,false,
               "TP Points. Take profit for this signal, in broker points.",true);
    PanelLabel(PANEL_PL_LABEL,narrow ? "P/L" : "Floating P/L",pl_edge,header_center,pl_width,PANEL_MUTED,9,false,true,"",true);
@@ -1077,7 +1089,7 @@ void DrawPanel()
             const bool create=FindIndexEdit(visible_index_edits,row.id)<0;
             DrawTradeEdit(signal_index_edit+row.id,index_left,y+(row_height-22)/2,row_index_width,
                           SignalSettingEditText(signal_trade_index_settings,row.id),
-                          "Press Enter to save. Blank uses Default Trade Index. Zero allows every eligible trade.",create);
+                          "Minimum open trades for new copies. Press Enter to save. Blank uses Default Trade Index. Zero disables this filter.",create);
             DrawTradeEdit(signal_tp_edit+row.id,tp_left,y+(row_height-22)/2,row_tp_width,
                           SignalSettingEditText(signal_tp_points_settings,row.id),
                           "Press Enter to save. Blank uses the default TakeProfit (Points). Zero leaves TP unset.",create);
@@ -1318,12 +1330,11 @@ int OnInit()
    next_schedule_check=now+(long)SCHEDULE_CHECK_SECONDS*1000;
    next_estimate_check=0;
    timer_ready=SetBridgeTimer();
-   Print("SignalStart Bridge v1.05 started. Check Experts for bridge and trading diagnostics.");
+   Print("SignalStart Bridge v1.06 started. Check Experts for bridge and trading diagnostics.");
    const string block=TradingBlockReason();
    if(block!="") LogBridgeIssue("Trade setup",block);
    ObjectsDeleteAll(0,prefix);
    panel_signals_available=receiver_ready && ReadPanelSignals();
-   panel_trade_indices_available=receiver_ready && ReadPanelTradeIndices();
    RefreshPanelDirections();
    CheckEstimatedDirection(snapshot_available && selected,true);
    ScheduleEstimateCheck((long)GetTickCount64());
@@ -1355,15 +1366,6 @@ void CheckSignalFeedDiagnostics()
 {
    if(!snapshot_available || !selected) return;
    if(!panel_signals_available) LogBridgeIssue("Signal feed","Could not read the selected signals from the shared folder.");
-   if(!panel_trade_indices_available)
-   {
-      for(int i=0;i<ArraySize(panel_signals);i++)
-      {
-         if(!panel_signals[i].enabled || SignalTradeIndex(panel_signals[i].id)==0) continue;
-         LogBridgeIssue("Trade index","Could not read the trade indices from the shared folder.");
-         break;
-      }
-   }
    if(!panel_signals_available) return;
    if(!PanelFeedFresh()) LogBridgeIssue("Signal feed",source_poll_due>0
       ? "The scheduled browser refresh is overdue. Check that the extension is running and connected."
@@ -1419,7 +1421,6 @@ void CheckBridge(const bool scheduled,const bool estimate_tick=false)
       ArrayFree(orders);
    }
    panel_signals_available=receiver_ready && ReadPanelSignals();
-   panel_trade_indices_available=receiver_ready && ReadPanelTradeIndices();
    CheckSignalFeedDiagnostics();
    if(scheduled && receiver_ready) UpdateSchedulePath();
    if(scheduled || !estimate_tick) RefreshPanelDirections();
